@@ -3,6 +3,9 @@ package com.example.mono   // 改成你项目里的包名
 import android.Manifest
 import android.content.ContentValues
 import android.graphics.*
+import android.app.AlertDialog
+import android.app.Dialog
+import java.io.File
 import android.graphics.drawable.GradientDrawable
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -43,8 +46,7 @@ uniform vec2 cells;
 uniform float contrast, grain, vignette, seed;
 void main() {
   float g = dot(texture2D(inputImageTexture, textureCoordinate).rgb, weights);
-  float s = g * g * (3.0 - 2.0 * g);
-  g = mix(g, s, contrast);
+  g = clamp((g - 0.5) * contrast + 0.5, 0.0, 1.0);
   g = pow(g, 1.1) * 0.95;   // 参考样张：中间调略沉，高光不过曝
   float n = fract(sin(dot(floor(textureCoordinate * cells) + seed, vec2(12.9898, 78.233))) * 43758.5453);
   g += (n - 0.5) * grain * 0.3 * (1.0 - abs(g - 0.5));
@@ -57,8 +59,8 @@ void main() {
 data class Look(var lens: Int = 0, var contrast: Float = .5f, var grain: Float = .35f, var vignette: Float = .15f)
 
 val LENS_NAMES = listOf("标准", "黄滤", "红滤", "绿滤")
-val WEIGHTS = listOf(floatArrayOf(.30f, .59f, .11f), floatArrayOf(.42f, .54f, .04f),
-    floatArrayOf(.80f, .20f, 0f), floatArrayOf(.20f, .72f, .08f))
+val WEIGHTS = listOf(floatArrayOf(.30f, .59f, .11f), floatArrayOf(.55f, .45f, 0f),
+    floatArrayOf(1f, 0f, 0f), floatArrayOf(.20f, .70f, .10f))
 
 // 预览和成片共用同一个着色器
 class Mono(private val look: Look, private val cellX: Float, private val cellY: Float) :
@@ -68,7 +70,7 @@ class Mono(private val look: Look, private val cellX: Float, private val cellY: 
     fun refresh() {
         setFloatVec3(loc("weights"), WEIGHTS[look.lens])
         setFloatVec2(loc("cells"), floatArrayOf(cellX, cellY))
-        setFloat(loc("contrast"), look.contrast)
+        setFloat(loc("contrast"), look.contrast + .55f)
         setFloat(loc("grain"), look.grain)
         setFloat(loc("vignette"), look.vignette)
         setFloat(loc("seed"), (0..100).random().toFloat())
@@ -88,6 +90,12 @@ class MainActivity : ComponentActivity() {
     private var camera: Camera? = null
     private var capture: ImageCapture? = null
     private var focal = 28
+    private val prefs by lazy { getSharedPreferences("mono", MODE_PRIVATE) }
+    private var raw = false
+    private var rawReady = false
+    private var quality = 0   // 0 高 1 标准 2 低
+    private var busy = false
+    private lateinit var applyLook: (Int, Int, Int, Int) -> Unit
     private var manual = false
     private var focus = 0f   // 0 = 无穷远，1 = 最近
 
@@ -98,6 +106,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         sound.load(MediaActionSound.SHUTTER_CLICK)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        focal = prefs.getInt("focal", 28); raw = prefs.getBoolean("raw", false); quality = prefs.getInt("quality", 0)
         preview = GPUImageView(this)
         preview.setScaleType(GPUImage.ScaleType.CENTER_INSIDE)
         preview.setRotation(Rotation.ROTATION_90)
@@ -114,6 +124,17 @@ class MainActivity : ComponentActivity() {
             }
         }
         frame.addView(preview)
+        val grid = object : View(this) {
+            val p = Paint().apply { color = 0x55FFFFFF; strokeWidth = 2f }
+            override fun onDraw(c: Canvas) {
+                for (i in 1..2) {
+                    c.drawLine(width * i / 3f, 0f, width * i / 3f, height.toFloat(), p)
+                    c.drawLine(0f, height * i / 3f, width.toFloat(), height * i / 3f, p)
+                }
+            }
+        }
+        grid.visibility = if (prefs.getBoolean("grid", false)) View.VISIBLE else View.GONE
+        frame.addView(grid)
         val bracket = TextView(this).apply {   // 对焦框
             background = box(Color.TRANSPARENT, 4, Color.LTGRAY); visibility = View.INVISIBLE
         }
@@ -135,9 +156,9 @@ class MainActivity : ComponentActivity() {
         frame.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
 
         val main = panel()
-        slider(main, "反差", 50) { look.contrast = it / 100f; filter.refresh() }
-        slider(main, "银盐颗粒", 35) { look.grain = it / 100f; filter.refresh() }
-        slider(main, "自然暗角", 15) { look.vignette = it / 100f; filter.refresh() }
+        val sc = slider(main, "反差", 50) { look.contrast = it / 100f; filter.refresh() }
+        val sg = slider(main, "银盐颗粒", 35) { look.grain = it / 100f; filter.refresh() }
+        val sv = slider(main, "自然暗角", 15) { look.vignette = it / 100f; filter.refresh() }
 
         val more = panel().apply { visibility = View.GONE }
         slider(more, "曝光补偿", 50) { p ->
@@ -153,10 +174,10 @@ class MainActivity : ComponentActivity() {
             press(this) { act(this) }
             row.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        chip("焦段 28mm") {
-            focal = when (focal) { 28 -> 35; 35 -> 50; else -> 28 }
+        val focalChip = chip("焦段 ${focal}mm") {
+            focal = when (focal) { 23 -> 28; 28 -> 35; else -> 23 }
             it.text = "焦段 ${focal}mm"
-            camera?.cameraControl?.setZoomRatio(focal / 24f)
+            applyZoom()
         }
         chip("自动对焦") {
             manual = !manual
@@ -183,11 +204,20 @@ class MainActivity : ComponentActivity() {
             items.add(t)
             tabs.addView(t, LinearLayout.LayoutParams(0, dp(46), 1f))
         }
-        select(look.lens)
+        applyLook = { lens, c, g, v -> select(lens); sc.progress = c; sg.progress = g; sv.progress = v }
+        applyLook(prefs.getInt("lens", 0), prefs.getInt("c", 50), prefs.getInt("g", 35), prefs.getInt("v", 15))
+        val moreBtn = label("更多", 12, Color.WHITE).apply { pill() }
+        press(moreBtn) {
+            val open = more.visibility == View.GONE
+            more.visibility = if (open) View.VISIBLE else View.GONE
+            main.visibility = if (open) View.GONE else View.VISIBLE
+        }
+        frame.addView(moreBtn, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(8), dp(8)) })
 
         val bottom = FrameLayout(this)
         thumb = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = box(0xFF151517.toInt(), 8) }
-        press(thumb) { lastUri?.let { startActivity(Intent(Intent.ACTION_VIEW, it).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) } }
+        press(thumb) { gallery(0) }
+        refreshThumb()
         val shutter = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(0xFFF4F4F4.toInt()); setStroke(dp(5), Color.BLACK)
@@ -203,12 +233,11 @@ class MainActivity : ComponentActivity() {
             preview.animate().alpha(1f).setDuration(180).start()
             shoot()
         }
-        val gear = label("⚙", 24, Color.WHITE).apply { gravity = Gravity.CENTER; background = box(0xFF151517.toInt(), 28) }
-        press(gear) {
-            val open = more.visibility == View.GONE
-            more.visibility = if (open) View.VISIBLE else View.GONE
-            main.visibility = if (open) View.GONE else View.VISIBLE
+        val gear = ImageView(this).apply {
+            setImageResource(R.drawable.ic_tune); background = box(0xFF151517.toInt(), 28)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
+        press(gear) { settings(grid, focalChip) }
         bottom.addView(thumb, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL or Gravity.START).apply { marginStart = dp(16) })
         bottom.addView(ring, FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER))
         bottom.addView(gear, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL or Gravity.END).apply { marginEnd = dp(16) })
@@ -252,11 +281,11 @@ class MainActivity : ComponentActivity() {
         v.setOnClickListener { action() }
     }
 
-    private fun slider(root: LinearLayout, title: String, start: Int, change: (Int) -> Unit) {
+    private fun slider(root: LinearLayout, title: String, start: Int, change: (Int) -> Unit): SeekBar {
         val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val value = label("$start", 13, Color.WHITE).apply { gravity = Gravity.END }
         row.addView(label(title, 13, Color.GRAY), LinearLayout.LayoutParams(dp(64), -2))
-        row.addView(SeekBar(this).apply {
+        val bar = SeekBar(this).apply {
             max = 100; progress = start
             progressTintList = ColorStateList.valueOf(Color.WHITE)
             thumbTintList = ColorStateList.valueOf(Color.WHITE)
@@ -265,9 +294,11 @@ class MainActivity : ComponentActivity() {
                 override fun onStartTrackingTouch(s: SeekBar) {}
                 override fun onStopTrackingTouch(s: SeekBar) {}
             })
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        }
+        row.addView(bar, LinearLayout.LayoutParams(0, dp(34), 1f))
         row.addView(value, LinearLayout.LayoutParams(dp(32), -2))
         root.addView(row)
+        return bar
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
@@ -296,12 +327,19 @@ class MainActivity : ComponentActivity() {
                 preview.requestRender()
                 image.close()
             }
-            capture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
             val provider = future.get()
+            rawReady = ImageCapture.getImageCaptureCapabilities(provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA))
+                .supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+            capture = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .apply { if (rawReady && raw) setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG) }.build()
             provider.unbindAll()
-            camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture)
-            camera?.cameraControl?.setZoomRatio(focal / 24f)
+            try {
+                camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture)
+                applyZoom()
+            } catch (e: Exception) {
+                if (raw) { raw = false; toast("本机无法同时输出 RAW，已改为 JPG"); start() } else toast("相机启动失败")
+            }
         }, ContextCompat.getMainExecutor(this))
     }
 
@@ -341,39 +379,192 @@ class MainActivity : ComponentActivity() {
         camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
     }
 
-    private fun shoot() {
-        val shot = look.copy()
-        capture?.takePicture(worker, object : ImageCapture.OnImageCapturedCallback() {
-            override fun onCaptureSuccess(image: ImageProxy) {
-                try {
-                    val raw = image.toBitmap()
-                    val m = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
-                    val upright = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-                    val gpu = GPUImage(this@MainActivity)
-                    gpu.setFilter(Mono(shot, 1500f, 2000f))
-                    save(gpu.getBitmapWithFilterApplied(upright))
-                } catch (e: Throwable) {
-                    runOnUiThread { toast("处理失败：${e.message}") }
-                } finally { image.close() }
-            }
-            override fun onError(e: ImageCaptureException) = runOnUiThread { toast("拍摄失败") }
-        })
+    private fun applyZoom() { camera?.cameraControl?.setZoomRatio(maxOf(1f, focal / 23f)) }
+
+    override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
+        if (code != KeyEvent.KEYCODE_VOLUME_DOWN && code != KeyEvent.KEYCODE_VOLUME_UP) return super.onKeyDown(code, event)
+        if (event.repeatCount == 0) { sound.play(MediaActionSound.SHUTTER_CLICK); shoot() }
+        return true
     }
 
-    private fun save(bitmap: Bitmap) {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "MONO_${System.currentTimeMillis()}.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/MonoCamera")
+    override fun onPause() {
+        super.onPause()
+        prefs.edit().putInt("lens", look.lens).putInt("c", (look.contrast * 100).toInt())
+            .putInt("g", (look.grain * 100).toInt()).putInt("v", (look.vignette * 100).toInt()).apply()
+    }
+
+    private fun media(name: String, mime: String) = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+        put(MediaStore.Images.Media.MIME_TYPE, mime)
+        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/MonoCamera")
+    }
+
+    private fun shoot() {
+        val c = capture ?: return
+        if (busy) return
+        busy = true
+        val shot = look.copy()
+        val stamp = System.currentTimeMillis()
+        val temp = File(cacheDir, "shot_$stamp.jpg")
+        val jpeg = ImageCapture.OutputFileOptions.Builder(temp).build()
+        val done = object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                if (r.savedUri?.scheme == "content") return   // RAW 已直接存入相册
+                try {
+                    val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(temp)) { d, _, _ ->
+                        d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        if (quality == 2) d.setTargetSampleSize(2)
+                    }
+                    val gpu = GPUImage(this@MainActivity)
+                    gpu.setFilter(Mono(shot, 1500f, 2000f))
+                    save(gpu.getBitmapWithFilterApplied(bmp), stamp)
+                } catch (e: Throwable) {
+                    runOnUiThread { toast("处理失败：${e.message}") }
+                } finally { temp.delete(); busy = false }
+            }
+            override fun onError(e: ImageCaptureException) { busy = false; runOnUiThread { toast("拍摄失败") } }
         }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        if (raw && rawReady) {
+            val dng = ImageCapture.OutputFileOptions.Builder(contentResolver,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, media("MONO_$stamp.dng", "image/x-adobe-dng")).build()
+            c.takePicture(dng, jpeg, worker, done)
+        } else c.takePicture(jpeg, worker, done)
+    }
+
+    private fun save(bitmap: Bitmap, stamp: Long) {
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, media("MONO_$stamp.jpg", "image/jpeg"))
         val ok = uri != null && contentResolver.openOutputStream(uri)?.use {
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)
+            bitmap.compress(Bitmap.CompressFormat.JPEG, intArrayOf(97, 88, 75)[quality], it)
         } == true
-        runOnUiThread {
-            if (ok) lastUri = uri
-            if (ok) thumb.setImageBitmap(Bitmap.createScaledBitmap(bitmap, 150, 200, true))
-            toast(if (ok) "已保存到相册" else "保存失败")
+        runOnUiThread { if (ok) refreshThumb(); toast(if (ok) "已保存到相册" else "保存失败") }
+    }
+
+    // MARK: 应用内相册
+    private fun photos(): List<Uri> {
+        val base = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val list = mutableListOf<Uri>()
+        contentResolver.query(base, arrayOf("_id"), "relative_path LIKE ? AND mime_type = ?",
+            arrayOf("Pictures/MonoCamera%", "image/jpeg"), "_id DESC")?.use {
+            while (it.moveToNext()) list.add(Uri.withAppendedPath(base, it.getLong(0).toString()))
         }
+        return list
+    }
+
+    private fun refreshThumb() {
+        val u = photos().firstOrNull()
+        if (u == null) thumb.setImageDrawable(null)
+        else thumb.setImageBitmap(contentResolver.loadThumbnail(u, Size(200, 200), null))
+    }
+
+    private fun page() = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+    private fun column() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK)
+        setPadding(dp(16), dp(16), dp(16), dp(16))
+    }
+    private fun action(t: String, run: () -> Unit) = label(t, 16, Color.WHITE).apply {
+        gravity = Gravity.CENTER; background = box(0xFF222224.toInt(), 24)
+        setPadding(dp(16), dp(10), dp(16), dp(10)); press(this, run)
+    }
+
+    private fun gallery(start: Int) {
+        val list = photos()
+        if (list.isEmpty()) { toast("还没有照片"); return }
+        var i = start.coerceIn(0, list.size - 1)
+        val d = page()
+        val col = column()
+        val count = label("", 14, Color.GRAY).apply { gravity = Gravity.CENTER }
+        val img = ImageView(this)
+        fun show() { img.setImageURI(list[i]); count.text = "${i + 1} / ${list.size}" }
+        var downX = 0f
+        img.setOnTouchListener { _, e ->   // 左右滑动翻看
+            if (e.action == MotionEvent.ACTION_DOWN) downX = e.x
+            if (e.action == MotionEvent.ACTION_UP && kotlin.math.abs(e.x - downX) > dp(48)) {
+                i = (i + if (e.x < downX) 1 else -1).coerceIn(0, list.size - 1); show()
+            }
+            true
+        }
+        col.addView(count)
+        col.addView(img, LinearLayout.LayoutParams(-1, 0, 1f))
+        val bar = LinearLayout(this)
+        bar.addView(action("返回") { d.dismiss() }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(action("删除") {
+            AlertDialog.Builder(this).setMessage("删除这张照片？").setNegativeButton("取消", null)
+                .setPositiveButton("删除") { _, _ ->
+                    try { contentResolver.delete(list[i], null, null) } catch (e: SecurityException) { toast("无法删除，请到系统相册处理") }
+                    d.dismiss(); refreshThumb(); if (photos().isNotEmpty()) gallery(i)
+                }.show()
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) })
+        col.addView(bar)
+        show(); d.setContentView(col); d.show()
+    }
+
+    // MARK: 设置
+    private fun choice(col: LinearLayout, title: String, names: List<String>, current: Int, pick: (Int) -> Unit) {
+        col.addView(label(title, 14, Color.GRAY).apply { setPadding(0, dp(18), 0, dp(8)) })
+        val row = LinearLayout(this).apply { background = box(0xFF151517.toInt(), 10); setPadding(dp(4), dp(4), dp(4), dp(4)) }
+        val items = names.map { label(it, 14, Color.GRAY).apply { gravity = Gravity.CENTER } }
+        fun mark(n: Int) = items.forEachIndexed { k, t ->
+            t.background = box(if (k == n) Color.WHITE else Color.TRANSPARENT, 8)
+            t.setTextColor(if (k == n) Color.BLACK else Color.GRAY)
+        }
+        items.forEachIndexed { k, t ->
+            press(t) { mark(k); pick(k) }
+            row.addView(t, LinearLayout.LayoutParams(0, dp(40), 1f))
+        }
+        mark(current); col.addView(row)
+    }
+
+    private fun settings(grid: View, focalChip: TextView) {
+        val d = page()
+        val col = column()
+        col.addView(action("‹ 返回相机") { d.dismiss() })
+        val focals = listOf(23, 28, 35)
+        choice(col, "主摄默认焦距", focals.map { "${it}mm" }, focals.indexOf(focal)) {
+            focal = focals[it]; prefs.edit().putInt("focal", focal).apply()
+            focalChip.text = "焦段 ${focal}mm"; applyZoom()
+        }
+        choice(col, "照片格式", listOf("JPG", "JPG+RAW"), if (raw) 1 else 0) {
+            if (it == 1 && !rawReady) toast("本机不支持 RAW，将只保存 JPG")
+            raw = it == 1; prefs.edit().putBoolean("raw", raw).apply(); start()
+        }
+        choice(col, "照片质量", listOf("高", "标准", "低"), quality) { quality = it; prefs.edit().putInt("quality", it).apply() }
+        choice(col, "构图网格", listOf("关", "开"), if (grid.visibility == View.VISIBLE) 1 else 0) {
+            grid.visibility = if (it == 1) View.VISIBLE else View.GONE
+            prefs.edit().putBoolean("grid", it == 1).apply()
+        }
+        col.addView(action("参数预设 ›") { presets(d) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
+        d.setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(col) })
+        d.show()
+    }
+
+    // 预设格式：名称,滤镜,反差,颗粒,暗角
+    private fun presets(parent: Dialog) {
+        val d = page()
+        val col = column()
+        val mine = prefs.getString("mine", "")!!.split(";").filter { it.isNotEmpty() }
+        col.addView(action("‹ 返回") { d.dismiss() })
+        col.addView(action("＋ 保存当前参数") {
+            val p = "我的预设 ${mine.size + 1},${look.lens},${(look.contrast * 100).toInt()},${(look.grain * 100).toInt()},${(look.vignette * 100).toInt()}"
+            prefs.edit().putString("mine", (mine + p).joinToString(";")).apply()
+            d.dismiss(); presets(parent)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        col.addView(label("点「应用到相机」即可直接使用，不用先保存", 13, Color.GRAY).apply { setPadding(0, dp(12), 0, 0) })
+        val codes = listOf("STD", "Y48", "R25", "G11")
+        for (p in listOf("森山街拍高反差,2,72,38,25", "标准纪实平衡,0,50,18,12",
+                "黄滤通透人像,1,58,22,18", "绿滤建筑层次,3,62,28,20") + mine) {
+            val x = p.split(",")
+            val (lens, c, g, v) = x.drop(1).map { it.toInt() }
+            val w = WEIGHTS[lens]
+            val card = column().apply { background = box(0xFF151517.toInt(), 12) }
+            card.addView(label("${x[0]}   ${codes[lens]}", 18, Color.WHITE))
+            card.addView(label("反差 $c · 颗粒 $g · 暗角 $v", 15, Color.WHITE))
+            card.addView(label("RGB Mixer R:%.2f G:%.2f B:%.2f · Contrast %.2f".format(w[0], w[1], w[2], 1 + (c - 45) / 100f), 12, Color.GRAY))
+            card.addView(action("应用到相机") {
+                applyLook(lens, c, g, v); d.dismiss(); parent.dismiss(); toast("已应用：${x[0]}")
+            }, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END; topMargin = dp(8) })
+            col.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        }
+        d.setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(col) })
+        d.show()
     }
 }

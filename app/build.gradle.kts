@@ -9,7 +9,7 @@ android {
         applicationId = "com.example.mono"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
+        versionCode = 2
         versionName = "0.1"
     }
     compileOptions {
@@ -19,9 +19,9 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
-    implementation("androidx.camera:camera-core:1.4.2")
-    implementation("androidx.camera:camera-camera2:1.4.2")
-    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-core:1.5.1")
+    implementation("androidx.camera:camera-camera2:1.5.1")
+    implementation("androidx.camera:camera-lifecycle:1.5.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("jp.co.cyberagent.android:gpuimage:2.1.0")
 }
