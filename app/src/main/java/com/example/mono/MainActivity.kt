@@ -49,12 +49,14 @@ void main() {
   g = clamp((g - 0.5) * contrast + 0.5, 0.0, 1.0);
   g = pow(g, 1.1) * 0.95;   // 参考样张：中间调略沉，高光不过曝
   float n = fract(sin(dot(floor(textureCoordinate * cells) + seed, vec2(12.9898, 78.233))) * 43758.5453);
-  g += (n - 0.5) * grain * 0.3 * (1.0 - abs(g - 0.5));
+  g += (n - 0.5) * grain * 0.6 * (1.0 - abs(g - 0.5));
   float d = distance(textureCoordinate, vec2(0.5));
-  g *= 1.0 - vignette * smoothstep(0.3, 0.75, d);
+  g *= 1.0 - min(vignette * 1.4, 1.0) * smoothstep(0.18, 0.72, d);
   gl_FragColor = vec4(vec3(g), 1.0);
 }
 """
+
+fun gain(c: Float) = Math.pow(2.0, (c - .4) * 2.2).toFloat()
 
 data class Look(var lens: Int = 0, var contrast: Float = .5f, var grain: Float = .35f, var vignette: Float = .15f)
 
@@ -65,12 +67,18 @@ val WEIGHTS = listOf(floatArrayOf(.30f, .59f, .11f), floatArrayOf(.55f, .45f, 0f
 // 预览和成片共用同一个着色器
 class Mono(private val look: Look, private val cellX: Float, private val cellY: Float) :
     GPUImageFilter(NO_FILTER_VERTEX_SHADER, SHADER) {
-    override fun onInitialized() { super.onInitialized(); refresh() }
-    private fun loc(n: String) = GLES20.glGetUniformLocation(program, n)
+    private val locations = HashMap<String, Int>()
+    override fun onInitialized() {
+        super.onInitialized()
+        for (n in listOf("weights", "cells", "contrast", "grain", "vignette", "seed"))
+            locations[n] = GLES20.glGetUniformLocation(program, n)
+        refresh()
+    }
+    private fun loc(n: String) = locations[n] ?: -1
     fun refresh() {
         setFloatVec3(loc("weights"), WEIGHTS[look.lens])
         setFloatVec2(loc("cells"), floatArrayOf(cellX, cellY))
-        setFloat(loc("contrast"), look.contrast + .55f)
+        setFloat(loc("contrast"), gain(look.contrast))
         setFloat(loc("grain"), look.grain)
         setFloat(loc("vignette"), look.vignette)
         setFloat(loc("seed"), (0..100).random().toFloat())
@@ -80,10 +88,11 @@ class Mono(private val look: Look, private val cellX: Float, private val cellY: 
 @OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : ComponentActivity() {
     private val look = Look()
-    private val filter = Mono(look, 2000f, 1500f)
+    private val filter = Mono(look, 900f, 675f)
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var preview: GPUImageView
     private lateinit var thumb: ImageView
+    private lateinit var evBar: SeekBar
     private lateinit var info: TextView
     private var lastUri: Uri? = null
     private val sound = MediaActionSound()
@@ -135,21 +144,8 @@ class MainActivity : ComponentActivity() {
         }
         grid.visibility = if (prefs.getBoolean("grid", false)) View.VISIBLE else View.GONE
         frame.addView(grid)
-        val bracket = TextView(this).apply {   // 对焦框
-            background = box(Color.TRANSPARENT, 4, Color.LTGRAY); visibility = View.INVISIBLE
-        }
-        frame.addView(View(this).apply {
-            setOnTouchListener { v, e ->
-                if (e.action == MotionEvent.ACTION_UP && !manual) {
-                    tapFocus(e.x / v.width, e.y / v.height)
-                    bracket.x = e.x - dp(32); bracket.y = e.y - dp(32)
-                    bracket.visibility = View.VISIBLE
-                    bracket.postDelayed({ bracket.visibility = View.INVISIBLE }, 900)
-                }
-                true
-            }
-        })
-        frame.addView(bracket, FrameLayout.LayoutParams(dp(64), dp(64)))
+        val touch = ExposureView(this, { x, y -> tapFocus(x, y) }) { evBar.progress = it }
+        frame.addView(touch)
         info = label("—", 12, Color.WHITE).apply { pill() }
         val badge = label("", 12, Color.WHITE).apply { pill() }
         frame.addView(info, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(8), dp(8), 0, 0) })
@@ -161,7 +157,7 @@ class MainActivity : ComponentActivity() {
         val sv = slider(main, "自然暗角", 15) { look.vignette = it / 100f; filter.refresh() }
 
         val more = panel().apply { visibility = View.GONE }
-        slider(more, "曝光补偿", 50) { p ->
+        evBar = slider(more, "曝光补偿", 50) { p ->
             camera?.let {
                 val r = it.cameraInfo.exposureState.exposureCompensationRange
                 it.cameraControl.setExposureCompensationIndex(r.lower + (r.upper - r.lower) * p / 100)
@@ -389,8 +385,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        prefs.edit().putInt("lens", look.lens).putInt("c", (look.contrast * 100).toInt())
-            .putInt("g", (look.grain * 100).toInt()).putInt("v", (look.vignette * 100).toInt()).apply()
+        prefs.edit().putInt("lens", look.lens).putInt("c", Math.round(look.contrast * 100))
+            .putInt("g", Math.round(look.grain * 100)).putInt("v", Math.round(look.vignette * 100)).apply()
     }
 
     private fun media(name: String, mime: String) = ContentValues().apply {
@@ -416,7 +412,7 @@ class MainActivity : ComponentActivity() {
                         if (quality == 2) d.setTargetSampleSize(2)
                     }
                     val gpu = GPUImage(this@MainActivity)
-                    gpu.setFilter(Mono(shot, 1500f, 2000f))
+                    gpu.setFilter(Mono(shot, 675f, 900f))
                     save(gpu.getBitmapWithFilterApplied(bmp), stamp)
                 } catch (e: Throwable) {
                     runOnUiThread { toast("处理失败：${e.message}") }
@@ -453,7 +449,8 @@ class MainActivity : ComponentActivity() {
     private fun refreshThumb() {
         val u = photos().firstOrNull()
         if (u == null) thumb.setImageDrawable(null)
-        else thumb.setImageBitmap(contentResolver.loadThumbnail(u, Size(200, 200), null))
+        else try { thumb.setImageBitmap(contentResolver.loadThumbnail(u, Size(200, 200), null)) }
+        catch (e: java.io.IOException) { thumb.setImageDrawable(null) }
     }
 
     private fun page() = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
@@ -544,7 +541,7 @@ class MainActivity : ComponentActivity() {
         val mine = prefs.getString("mine", "")!!.split(";").filter { it.isNotEmpty() }
         col.addView(action("‹ 返回") { d.dismiss() })
         col.addView(action("＋ 保存当前参数") {
-            val p = "我的预设 ${mine.size + 1},${look.lens},${(look.contrast * 100).toInt()},${(look.grain * 100).toInt()},${(look.vignette * 100).toInt()}"
+            val p = "我的预设 ${mine.size + 1},${look.lens},${Math.round(look.contrast * 100)},${Math.round(look.grain * 100)},${Math.round(look.vignette * 100)}"
             prefs.edit().putString("mine", (mine + p).joinToString(";")).apply()
             d.dismiss(); presets(parent)
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
@@ -558,7 +555,7 @@ class MainActivity : ComponentActivity() {
             val card = column().apply { background = box(0xFF151517.toInt(), 12) }
             card.addView(label("${x[0]}   ${codes[lens]}", 18, Color.WHITE))
             card.addView(label("反差 $c · 颗粒 $g · 暗角 $v", 15, Color.WHITE))
-            card.addView(label("RGB Mixer R:%.2f G:%.2f B:%.2f · Contrast %.2f".format(w[0], w[1], w[2], 1 + (c - 45) / 100f), 12, Color.GRAY))
+            card.addView(label("RGB Mixer R:%.2f G:%.2f B:%.2f · Contrast %.2f".format(w[0], w[1], w[2], gain(c / 100f)), 12, Color.GRAY))
             card.addView(action("应用到相机") {
                 applyLook(lens, c, g, v); d.dismiss(); parent.dismiss(); toast("已应用：${x[0]}")
             }, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END; topMargin = dp(8) })
@@ -566,5 +563,71 @@ class MainActivity : ComponentActivity() {
         }
         d.setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(col) })
         d.show()
+    }
+}
+
+// 轻点对焦；长按出现小太阳滑块，上下拖动调曝光
+class ExposureView(context: android.content.Context, private val focusAt: (Float, Float) -> Unit,
+                   private val exposure: (Int) -> Unit) : View(context) {
+    private val d = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFD60A.toInt(); strokeWidth = 1.5f * d }
+    private var px = 0f
+    private var py = 0f
+    private var value = 50
+    private var startValue = 50
+    private var downY = 0f
+    private var boxOn = false
+    private var sliderOn = false
+    private val hide = Runnable { boxOn = false; sliderOn = false; invalidate() }
+    private val longPress = Runnable {
+        sliderOn = true; boxOn = true
+        focusAt(px / width, py / height)
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        invalidate()
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.action) {
+            MotionEvent.ACTION_DOWN -> {
+                removeCallbacks(hide)
+                downY = e.y; startValue = value
+                if (!sliderOn) { px = e.x; py = e.y; postDelayed(longPress, 450) }
+            }
+            MotionEvent.ACTION_MOVE -> if (sliderOn) {
+                value = (startValue + (downY - e.y) / (200 * d) * 100).toInt().coerceIn(0, 100)
+                exposure(value); invalidate()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPress)
+                val tap = e.action == MotionEvent.ACTION_UP && e.eventTime - e.downTime < 450
+                if (tap) {   // 轻点：重新对焦，曝光归零
+                    px = e.x; py = e.y; boxOn = true; sliderOn = false
+                    value = 50; exposure(value)
+                    focusAt(px / width, py / height); invalidate()
+                }
+                postDelayed(hide, if (sliderOn) 3000 else 900)
+            }
+        }
+        return true
+    }
+
+    override fun onDraw(c: Canvas) {
+        if (!boxOn) return
+        val r = 36 * d
+        paint.style = Paint.Style.STROKE
+        c.drawRect(px - r, py - r, px + r, py + r, paint)
+        if (!sliderOn) return
+        val x = if (px + r + 40 * d < width) px + r + 22 * d else px - r - 22 * d
+        val half = 70 * d
+        val sun = py + half - value / 100f * half * 2
+        c.drawLine(x, py - half, x, sun - 14 * d, paint)
+        c.drawLine(x, sun + 14 * d, x, py + half, paint)
+        c.drawCircle(x, sun, 5 * d, paint)
+        for (k in 0 until 8) {
+            val a = k * Math.PI / 4
+            val cos = Math.cos(a).toFloat()
+            val sin = Math.sin(a).toFloat()
+            c.drawLine(x + cos * 8 * d, sun + sin * 8 * d, x + cos * 11 * d, sun + sin * 11 * d, paint)
+        }
     }
 }
