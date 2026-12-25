@@ -46,17 +46,27 @@ uniform vec2 cells;
 uniform float contrast, grain, vignette, seed;
 void main() {
   float g = dot(texture2D(inputImageTexture, textureCoordinate).rgb, weights);
+  vec2 t = 0.5 / cells;
+  float blur = 0.25 * (dot(texture2D(inputImageTexture, textureCoordinate + t).rgb, weights)
+    + dot(texture2D(inputImageTexture, textureCoordinate - t).rgb, weights)
+    + dot(texture2D(inputImageTexture, textureCoordinate + vec2(t.x, -t.y)).rgb, weights)
+    + dot(texture2D(inputImageTexture, textureCoordinate + vec2(-t.x, t.y)).rgb, weights));
+  g = clamp(g + (g - blur) * 0.4, 0.0, 1.0);
   g = clamp((g - 0.5) * contrast + 0.5, 0.0, 1.0);
-  g = pow(g, 1.1) * 0.95;   // 参考样张：中间调略沉，高光不过曝
+  g = clamp((g - 0.015) / 0.93, 0.0, 1.0);
   float n = fract(sin(dot(floor(textureCoordinate * cells) + seed, vec2(12.9898, 78.233))) * 43758.5453);
-  g += (n - 0.5) * grain * 0.6 * (1.0 - abs(g - 0.5));
+  g += (n - 0.5) * grain * 0.25 * (1.0 - 0.85 * abs(2.0 * g - 1.0));
   float d = distance(textureCoordinate, vec2(0.5));
-  g *= 1.0 - min(vignette * 1.4, 1.0) * smoothstep(0.18, 0.72, d);
+  g *= 1.0 - vignette * smoothstep(0.18, 0.72, d);
   gl_FragColor = vec4(vec3(g), 1.0);
 }
 """
 
 fun gain(c: Float) = Math.pow(2.0, (c - .4) * 2.2).toFloat()
+
+// 名称,滤镜,反差,颗粒,暗角
+val PRESETS = listOf("日常 · 纯净,0,52,12,8", "街头 · 高反差,2,72,38,25",
+    "人像 · 通透,1,58,18,15", "建筑 · 层次,3,62,24,18")
 
 data class Look(var lens: Int = 0, var contrast: Float = .5f, var grain: Float = .35f, var vignette: Float = .15f)
 
@@ -88,7 +98,7 @@ class Mono(private val look: Look, private val cellX: Float, private val cellY: 
 @OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : ComponentActivity() {
     private val look = Look()
-    private val filter = Mono(look, 900f, 675f)
+    private val filter = Mono(look, 1600f, 1200f)
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var preview: GPUImageView
     private lateinit var thumb: ImageView
@@ -104,6 +114,9 @@ class MainActivity : ComponentActivity() {
     private var rawReady = false
     private var quality = 0   // 0 高 1 标准 2 低
     private var busy = false
+    private var preset = 0
+    private var focusMode = 0   // 0 自动 1 是 1.5m 2 是 3m 3 手动
+    private val processor = Executors.newSingleThreadExecutor()
     private lateinit var applyLook: (Int, Int, Int, Int) -> Unit
     private var manual = false
     private var focus = 0f   // 0 = 无穷远，1 = 最近
@@ -144,7 +157,12 @@ class MainActivity : ComponentActivity() {
         }
         grid.visibility = if (prefs.getBoolean("grid", false)) View.VISIBLE else View.GONE
         frame.addView(grid)
-        val touch = ExposureView(this, { x, y -> tapFocus(x, y) }) { evBar.progress = it }
+        val touch = ExposureView(this, { x, y -> tapFocus(x, y) }, { step ->
+            preset = (preset + step + PRESETS.size) % PRESETS.size
+            val p = PRESETS[preset].split(",")
+            applyLook(p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4].toInt())
+            toast(p[0])
+        }) { evBar.progress = it }
         frame.addView(touch)
         info = label("—", 12, Color.WHITE).apply { pill() }
         val badge = label("", 12, Color.WHITE).apply { pill() }
@@ -175,12 +193,17 @@ class MainActivity : ComponentActivity() {
             it.text = "焦段 ${focal}mm"
             applyZoom()
         }
-        chip("自动对焦") {
-            manual = !manual
-            it.text = if (manual) "手动对焦" else "自动对焦"
-            applyFocus()
-        }
         more.addView(row)
+
+        val names = listOf("自动对焦", "定焦 1.5m", "定焦 3m", "手动对焦")
+        focusMode = prefs.getInt("focusMode", 0); manual = focusMode > 0
+        val focusBtn = label(names[focusMode], 12, Color.WHITE).apply { pill() }
+        press(focusBtn) {
+            focusMode = (focusMode + 1) % 4; manual = focusMode > 0
+            focusBtn.text = names[focusMode]; applyFocus()
+            prefs.edit().putInt("focusMode", focusMode).apply()
+        }
+        frame.addView(focusBtn, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(8), 0, 0, dp(8)) })
 
         val tabs = panel().apply { orientation = LinearLayout.HORIZONTAL }
         val codes = listOf("STD", "Y48", "R25", "G11")
@@ -201,7 +224,7 @@ class MainActivity : ComponentActivity() {
             tabs.addView(t, LinearLayout.LayoutParams(0, dp(46), 1f))
         }
         applyLook = { lens, c, g, v -> select(lens); sc.progress = c; sg.progress = g; sv.progress = v }
-        applyLook(prefs.getInt("lens", 0), prefs.getInt("c", 50), prefs.getInt("g", 35), prefs.getInt("v", 15))
+        applyLook(prefs.getInt("lens", 0), prefs.getInt("c", 52), prefs.getInt("g", 12), prefs.getInt("v", 8))
         val moreBtn = label("更多", 12, Color.WHITE).apply { pill() }
         press(moreBtn) {
             val open = more.visibility == View.GONE
@@ -248,6 +271,7 @@ class MainActivity : ComponentActivity() {
         root.addView(bottom, LinearLayout.LayoutParams(-1, dp(92)))
         setContentView(root)
         permission.launch(Manifest.permission.CAMERA)
+        pending().listFiles { f -> f.extension == "jpg" }?.forEach { processor.execute { develop(it) } }
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -327,12 +351,12 @@ class MainActivity : ComponentActivity() {
             rawReady = ImageCapture.getImageCaptureCapabilities(provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA))
                 .supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
             capture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .apply { if (rawReady && raw) setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG) }.build()
             provider.unbindAll()
             try {
                 camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis, capture)
-                applyZoom()
+                applyZoom(); applyFocus()
             } catch (e: Exception) {
                 if (raw) { raw = false; toast("本机无法同时输出 RAW，已改为 JPG"); start() } else toast("相机启动失败")
             }
@@ -365,7 +389,7 @@ class MainActivity : ComponentActivity() {
             .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         control.setCaptureRequestOptions(CaptureRequestOptions.Builder()
             .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, nearest * focus)
+            .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, when (focusMode) { 1 -> minOf(nearest, 1 / 1.5f); 2 -> minOf(nearest, 1 / 3f); else -> nearest * focus })
             .build())
     }
 
@@ -395,28 +419,23 @@ class MainActivity : ComponentActivity() {
         put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/MonoCamera")
     }
 
+    private fun pending() = File(filesDir, "pending").apply { mkdirs() }
+
     private fun shoot() {
         val c = capture ?: return
         if (busy) return
         busy = true
-        val shot = look.copy()
         val stamp = System.currentTimeMillis()
-        val temp = File(cacheDir, "shot_$stamp.jpg")
-        val jpeg = ImageCapture.OutputFileOptions.Builder(temp).build()
+        val tag = listOf(stamp, look.lens, Math.round(look.contrast * 100), Math.round(look.grain * 100),
+            Math.round(look.vignette * 100), focal).joinToString("_")
+        val part = File(pending(), "$tag.part")
+        val jpeg = ImageCapture.OutputFileOptions.Builder(part).build()
         val done = object : ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(r: ImageCapture.OutputFileResults) {
                 if (r.savedUri?.scheme == "content") return   // RAW 已直接存入相册
-                try {
-                    val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(temp)) { d, _, _ ->
-                        d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                        if (quality == 2) d.setTargetSampleSize(2)
-                    }
-                    val gpu = GPUImage(this@MainActivity)
-                    gpu.setFilter(Mono(shot, 675f, 900f))
-                    save(gpu.getBitmapWithFilterApplied(bmp), stamp)
-                } catch (e: Throwable) {
-                    runOnUiThread { toast("处理失败：${e.message}") }
-                } finally { temp.delete(); busy = false }
+                busy = false
+                val file = File(pending(), "$tag.jpg")
+                if (part.renameTo(file)) processor.execute { develop(file) }
             }
             override fun onError(e: ImageCaptureException) { busy = false; runOnUiThread { toast("拍摄失败") } }
         }
@@ -427,12 +446,101 @@ class MainActivity : ComponentActivity() {
         } else c.takePicture(jpeg, worker, done)
     }
 
-    private fun save(bitmap: Bitmap, stamp: Long) {
+    private fun develop(file: File) {
+        try {
+            val x = file.nameWithoutExtension.split("_").map { it.toLong() }
+            val shot = Look(x[1].toInt(), x[2] / 100f, x[3] / 100f, x[4] / 100f)
+            val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { d, _, _ ->
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                if (quality == 2) d.setTargetSampleSize(2)
+            }
+            val gpu = GPUImage(this)
+            gpu.setFilter(Mono(shot, 1500f, 2000f))
+            val exif = android.media.ExifInterface(file.path)
+            val t = exif.getAttributeDouble(android.media.ExifInterface.TAG_EXPOSURE_TIME, 0.0)
+            val iso = exif.getAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS)
+            var info = "JIEWAI Mono   ${x[5]}mm"
+            if (t > 0 && t < 1) info += "   1/${Math.round(1 / t)}s"
+            if (iso != null) info += "   ISO $iso"
+            if (save(decorate(gpu.getBitmapWithFilterApplied(bmp), info, x[0], x[5], exif), x[0])) file.delete()
+        } catch (e: Throwable) {
+            runOnUiThread { toast("处理失败，原片已保留，下次打开重试") }
+        }
+    }
+
+    // 可选白边框与参数水印
+    private fun markStyle() = prefs.getInt("markStyle", if (prefs.getBoolean("mark", false)) 1 else 0)
+
+    // 标志水印：白底栏，左侧标志，竖线，右侧参数与时间
+    private fun studio(src: Bitmap, stamp: Long, mm: Long, exif: android.media.ExifInterface): Bitmap {
+        val unit = minOf(src.width, src.height) / 100f
+        val side = if (prefs.getBoolean("frame", false)) (unit * 4).toInt() else 0
+        val foot = (unit * 15).toInt()
+        val out = Bitmap.createBitmap(src.width + side * 2, src.height + side + foot, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.WHITE)
+        c.drawBitmap(src, side.toFloat(), side.toFloat(), null)
+        val top = (out.height - foot).toFloat()
+        val logo = BitmapFactory.decodeResource(resources, R.drawable.studio_mark)
+        val h = unit * 9.5f
+        val w = h * logo.width / logo.height
+        val cx = side + unit * 12
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        c.drawBitmap(logo, null, RectF(cx - w / 2, top + unit * 1.8f, cx + w / 2, top + unit * 1.8f + h), p)
+        p.color = 0xFF555555.toInt(); p.textAlign = Paint.Align.CENTER
+        p.textSize = unit * 1.7f; p.letterSpacing = 0.12f
+        c.drawText("JIEWAISTUDIO", cx, top + unit * 13.6f, p)
+        val line = side + unit * 24
+        p.color = Color.LTGRAY
+        c.drawRect(line, top + unit * 3.5f, line + unit * 0.25f, top + unit * 11.5f, p)
+
+        val parts = mutableListOf("${mm}mm")
+        val f = exif.getAttributeDouble(android.media.ExifInterface.TAG_F_NUMBER, 0.0)
+        val t = exif.getAttributeDouble(android.media.ExifInterface.TAG_EXPOSURE_TIME, 0.0)
+        val iso = exif.getAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS)
+        if (f > 0) parts.add("f/$f")
+        if (t > 0) parts.add(if (t < 1) "1/${Math.round(1 / t)}s" else "${Math.round(t)}s")
+        if (iso != null) parts.add("ISO$iso")
+        p.textAlign = Paint.Align.LEFT; p.letterSpacing = 0f
+        p.color = 0xFF222222.toInt(); p.textSize = unit * 3.4f; p.typeface = Typeface.DEFAULT_BOLD
+        c.drawText(parts.joinToString("  "), line + unit * 3, top + unit * 7, p)
+        p.color = Color.GRAY; p.textSize = unit * 2.7f; p.typeface = Typeface.DEFAULT
+        val date = java.text.SimpleDateFormat("yyyy.MM.dd  HH:mm", java.util.Locale.US).format(java.util.Date(stamp))
+        c.drawText(date, line + unit * 3, top + unit * 11.5f, p)
+        return out
+    }
+
+    private fun decorate(src: Bitmap, text: String, stamp: Long, mm: Long, exif: android.media.ExifInterface): Bitmap {
+        if (markStyle() == 2) return studio(src, stamp, mm, exif)
+        val frame = prefs.getBoolean("frame", false)
+        val mark = markStyle() == 1
+        if (!frame && !mark) return src
+        val unit = minOf(src.width, src.height) / 100f
+        val side = if (frame) (unit * 4).toInt() else 0
+        val foot = if (frame && mark) (unit * 11).toInt() else side
+        val out = Bitmap.createBitmap(src.width + side * 2, src.height + side + foot, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.WHITE)
+        c.drawBitmap(src, side.toFloat(), side.toFloat(), null)
+        if (mark) {
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = unit * 2.8f; color = if (frame) Color.DKGRAY else Color.WHITE
+                if (!frame) setShadowLayer(unit / 2, 0f, 0f, Color.BLACK)
+            }
+            c.drawText(text, side + if (frame) 0f else unit * 3,
+                if (frame) out.height - foot / 2f + unit else out.height - unit * 3, p)
+        }
+        return out
+    }
+
+    private fun save(bitmap: Bitmap, stamp: Long): Boolean {
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, media("MONO_$stamp.jpg", "image/jpeg"))
         val ok = uri != null && contentResolver.openOutputStream(uri)?.use {
             bitmap.compress(Bitmap.CompressFormat.JPEG, intArrayOf(97, 88, 75)[quality], it)
         } == true
+        if (!ok && uri != null) contentResolver.delete(uri, null, null)
         runOnUiThread { if (ok) refreshThumb(); toast(if (ok) "已保存到相册" else "保存失败") }
+        return ok
     }
 
     // MARK: 应用内相册
@@ -529,6 +637,12 @@ class MainActivity : ComponentActivity() {
             grid.visibility = if (it == 1) View.VISIBLE else View.GONE
             prefs.edit().putBoolean("grid", it == 1).apply()
         }
+        choice(col, "成片白边框", listOf("关", "开"), if (prefs.getBoolean("frame", false)) 1 else 0) {
+            prefs.edit().putBoolean("frame", it == 1).apply()
+        }
+        choice(col, "参数水印", listOf("关", "参数文字", "JIEWAI 标志"), markStyle()) {
+            prefs.edit().putInt("markStyle", it).apply()
+        }
         col.addView(action("参数预设 ›") { presets(d) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
         d.setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(col) })
         d.show()
@@ -547,8 +661,7 @@ class MainActivity : ComponentActivity() {
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         col.addView(label("点「应用到相机」即可直接使用，不用先保存", 13, Color.GRAY).apply { setPadding(0, dp(12), 0, 0) })
         val codes = listOf("STD", "Y48", "R25", "G11")
-        for (p in listOf("森山街拍高反差,2,72,38,25", "标准纪实平衡,0,50,18,12",
-                "黄滤通透人像,1,58,22,18", "绿滤建筑层次,3,62,28,20") + mine) {
+        for (p in PRESETS + mine) {
             val x = p.split(",")
             val (lens, c, g, v) = x.drop(1).map { it.toInt() }
             val w = WEIGHTS[lens]
@@ -568,6 +681,7 @@ class MainActivity : ComponentActivity() {
 
 // 轻点对焦；长按出现小太阳滑块，上下拖动调曝光
 class ExposureView(context: android.content.Context, private val focusAt: (Float, Float) -> Unit,
+                   private val swipe: (Int) -> Unit,
                    private val exposure: (Int) -> Unit) : View(context) {
     private val d = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFD60A.toInt(); strokeWidth = 1.5f * d }
@@ -576,6 +690,7 @@ class ExposureView(context: android.content.Context, private val focusAt: (Float
     private var value = 50
     private var startValue = 50
     private var downY = 0f
+    private var downX = 0f
     private var boxOn = false
     private var sliderOn = false
     private val hide = Runnable { boxOn = false; sliderOn = false; invalidate() }
@@ -590,17 +705,22 @@ class ExposureView(context: android.content.Context, private val focusAt: (Float
         when (e.action) {
             MotionEvent.ACTION_DOWN -> {
                 removeCallbacks(hide)
-                downY = e.y; startValue = value
+                downY = e.y; downX = e.x; startValue = value
                 if (!sliderOn) { px = e.x; py = e.y; postDelayed(longPress, 450) }
             }
-            MotionEvent.ACTION_MOVE -> if (sliderOn) {
+            MotionEvent.ACTION_MOVE -> if (!sliderOn) {
+                if (kotlin.math.abs(e.x - downX) > 12 * d || kotlin.math.abs(e.y - downY) > 12 * d) removeCallbacks(longPress)
+            } else {
                 value = (startValue + (downY - e.y) / (200 * d) * 100).toInt().coerceIn(0, 100)
                 exposure(value); invalidate()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
                 val tap = e.action == MotionEvent.ACTION_UP && e.eventTime - e.downTime < 450
-                if (tap) {   // 轻点：重新对焦，曝光归零
+                val dx = e.x - downX
+                if (!sliderOn && kotlin.math.abs(dx) > 60 * d && kotlin.math.abs(dx) > 1.5f * kotlin.math.abs(e.y - downY)) {
+                    swipe(if (dx < 0) 1 else -1)
+                } else if (tap) {   // 轻点：重新对焦，曝光归零
                     px = e.x; py = e.y; boxOn = true; sliderOn = false
                     value = 50; exposure(value)
                     focusAt(px / width, py / height); invalidate()
