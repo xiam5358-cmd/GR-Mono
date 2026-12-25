@@ -66,7 +66,27 @@ fun gain(c: Float) = Math.pow(2.0, (c - .4) * 2.2).toFloat()
 
 // 名称,滤镜,反差,颗粒,暗角
 val PRESETS = listOf("日常 · 纯净,0,52,12,8", "街头 · 高反差,2,72,38,25",
-    "人像 · 通透,1,58,18,15", "建筑 · 层次,3,62,24,18")
+    "人像 · 通透,1,58,18,15", "建筑 · 层次,3,62,24,18",
+    "夜色 · 浓黑,0,68,45,35", "雾感 · 柔灰,1,32,20,8", "胶片 · 粗颗粒,0,60,85,22",
+    "强光 · 硬调,2,88,30,15", "静物 · 细腻,3,48,8,10", "复古 · 暗角,1,55,40,60")
+val FRAMES = listOf("无", "胶片", "黑边", "白边")
+
+// 胶片齿孔，预览和成片共用；竖图画在左右，横图画在上下
+fun sprockets(c: Canvas, w: Int, h: Int, band: Float) {
+    val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFE8E8E8.toInt() }
+    val tall = h >= w
+    val len = (if (tall) h else w).toFloat()
+    val step = band * 1.1f
+    var pos = step * .3f
+    while (pos < len) {
+        for (edge in listOf(band * .25f, (if (tall) w else h) - band * .75f)) {
+            val r = if (tall) RectF(edge, pos, edge + band * .5f, pos + step * .55f)
+                    else RectF(pos, edge, pos + step * .55f, edge + band * .5f)
+            c.drawRoundRect(r, band * .1f, band * .1f, p)
+        }
+        pos += step
+    }
+}
 
 data class Look(var lens: Int = 0, var contrast: Float = .5f, var grain: Float = .35f, var vignette: Float = .15f)
 
@@ -205,6 +225,29 @@ class MainActivity : ComponentActivity() {
         }
         frame.addView(focusBtn, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(8), 0, 0, dp(8)) })
 
+        val film = object : View(this) {
+            override fun onDraw(c: Canvas) {
+                val style = frameStyle()
+                if (style == 0) return
+                val band = width * (if (style == 1) .09f else .035f)
+                val p = Paint().apply { color = if (style == 3) Color.WHITE else Color.BLACK; this.style = Paint.Style.STROKE; strokeWidth = band * 2 }
+                if (style == 1) {
+                    p.style = Paint.Style.FILL
+                    c.drawRect(0f, 0f, band, height.toFloat(), p)
+                    c.drawRect(width - band, 0f, width.toFloat(), height.toFloat(), p)
+                    sprockets(c, width, height, band)
+                } else c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+            }
+        }
+        frame.addView(film, 2)
+        val filmBtn = label("边框 ${FRAMES[frameStyle()]}", 12, Color.WHITE).apply { pill() }
+        press(filmBtn) {
+            val next = (frameStyle() + 1) % 4
+            prefs.edit().putInt("frameStyle", next).apply()
+            filmBtn.text = "边框 ${FRAMES[next]}"; film.invalidate()
+        }
+        frame.addView(filmBtn, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { setMargins(0, 0, 0, dp(8)) })
+
         val tabs = panel().apply { orientation = LinearLayout.HORIZONTAL }
         val codes = listOf("STD", "Y48", "R25", "G11")
         val items = mutableListOf<TextView>()
@@ -235,7 +278,7 @@ class MainActivity : ComponentActivity() {
 
         val bottom = FrameLayout(this)
         thumb = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = box(0xFF151517.toInt(), 8) }
-        press(thumb) { gallery(0) }
+        press(thumb) { if (waiting() != null) review() else gallery(0) }
         refreshThumb()
         val shutter = View(this).apply {
             background = GradientDrawable().apply {
@@ -247,7 +290,7 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(3), dp(3), dp(3), dp(3)); addView(shutter)
         }
         press(ring) {
-            sound.play(MediaActionSound.SHUTTER_CLICK)
+            click()
             preview.alpha = 0f
             preview.animate().alpha(1f).setDuration(180).start()
             shoot()
@@ -256,7 +299,7 @@ class MainActivity : ComponentActivity() {
             setImageResource(R.drawable.ic_tune); background = box(0xFF151517.toInt(), 28)
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
-        press(gear) { settings(grid, focalChip) }
+        press(gear) { settings(grid, focalChip) { film.invalidate(); filmBtn.text = "边框 ${FRAMES[frameStyle()]}" } }
         bottom.addView(thumb, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL or Gravity.START).apply { marginStart = dp(16) })
         bottom.addView(ring, FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER))
         bottom.addView(gear, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL or Gravity.END).apply { marginEnd = dp(16) })
@@ -403,7 +446,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
         if (code != KeyEvent.KEYCODE_VOLUME_DOWN && code != KeyEvent.KEYCODE_VOLUME_UP) return super.onKeyDown(code, event)
-        if (event.repeatCount == 0) { sound.play(MediaActionSound.SHUTTER_CLICK); shoot() }
+        if (event.repeatCount == 0) { click(); shoot() }
         return true
     }
 
@@ -462,19 +505,37 @@ class MainActivity : ComponentActivity() {
             var info = "JIEWAI Mono   ${x[5]}mm"
             if (t > 0 && t < 1) info += "   1/${Math.round(1 / t)}s"
             if (iso != null) info += "   ISO $iso"
-            if (save(decorate(gpu.getBitmapWithFilterApplied(bmp), info, x[0], x[5], exif), x[0])) file.delete()
+            if (save(decorate(border(gpu.getBitmapWithFilterApplied(bmp)), info, x[0], x[5], exif), x[0])) file.delete()
         } catch (e: Throwable) {
             runOnUiThread { toast("处理失败，原片已保留，下次打开重试") }
         }
     }
 
     // 可选白边框与参数水印
+    private fun click() { if (prefs.getBoolean("sound", true)) sound.play(MediaActionSound.SHUTTER_CLICK) }
+    private fun frameStyle() = prefs.getInt("frameStyle", 0)
+
+    private fun border(src: Bitmap): Bitmap {
+        val style = frameStyle()
+        if (style != 1 && style != 2) return src
+        val tall = src.height >= src.width
+        val band = minOf(src.width, src.height) * (if (style == 1) .09f else .04f)
+        val dx = if (tall || style == 2) band.toInt() else (band * .3f).toInt()
+        val dy = if (!tall || style == 2) band.toInt() else (band * .3f).toInt()
+        val out = Bitmap.createBitmap(src.width + dx * 2, src.height + dy * 2, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.BLACK)
+        c.drawBitmap(src, dx.toFloat(), dy.toFloat(), null)
+        if (style == 1) sprockets(c, out.width, out.height, band)
+        return out
+    }
+
     private fun markStyle() = prefs.getInt("markStyle", if (prefs.getBoolean("mark", false)) 1 else 0)
 
     // 标志水印：白底栏，左侧标志，竖线，右侧参数与时间
     private fun studio(src: Bitmap, stamp: Long, mm: Long, exif: android.media.ExifInterface): Bitmap {
         val unit = minOf(src.width, src.height) / 100f
-        val side = if (prefs.getBoolean("frame", false)) (unit * 4).toInt() else 0
+        val side = if ((frameStyle() == 3)) (unit * 4).toInt() else 0
         val foot = (unit * 15).toInt()
         val out = Bitmap.createBitmap(src.width + side * 2, src.height + side + foot, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
@@ -512,7 +573,7 @@ class MainActivity : ComponentActivity() {
 
     private fun decorate(src: Bitmap, text: String, stamp: Long, mm: Long, exif: android.media.ExifInterface): Bitmap {
         if (markStyle() == 2) return studio(src, stamp, mm, exif)
-        val frame = prefs.getBoolean("frame", false)
+        val frame = (frameStyle() == 3)
         val mark = markStyle() == 1
         if (!frame && !mark) return src
         val unit = minOf(src.width, src.height) / 100f
@@ -534,6 +595,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun save(bitmap: Bitmap, stamp: Long): Boolean {
+        if (prefs.getBoolean("review", true)) {
+            val dir = File(filesDir, "review").apply { mkdirs() }
+            val part = File(dir, "$stamp.part")
+            val done = part.outputStream().use {
+                bitmap.compress(Bitmap.CompressFormat.JPEG, intArrayOf(97, 88, 75)[quality], it)
+            } && part.renameTo(File(dir, "$stamp.jpg"))
+            if (done) runOnUiThread { refreshThumb(); toast("已拍摄，待挑选 ${waitingList().size} 张") }
+            return done
+        }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, media("MONO_$stamp.jpg", "image/jpeg"))
         val ok = uri != null && contentResolver.openOutputStream(uri)?.use {
             bitmap.compress(Bitmap.CompressFormat.JPEG, intArrayOf(97, 88, 75)[quality], it)
@@ -555,6 +625,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshThumb() {
+        waiting()?.let {
+            thumb.setImageBitmap(BitmapFactory.decodeFile(it.path, BitmapFactory.Options().apply { inSampleSize = 16 }))
+            return
+        }
         val u = photos().firstOrNull()
         if (u == null) thumb.setImageDrawable(null)
         else try { thumb.setImageBitmap(contentResolver.loadThumbnail(u, Size(200, 200), null)) }
@@ -578,16 +652,9 @@ class MainActivity : ComponentActivity() {
         val d = page()
         val col = column()
         val count = label("", 14, Color.GRAY).apply { gravity = Gravity.CENTER }
-        val img = ImageView(this)
-        fun show() { img.setImageURI(list[i]); count.text = "${i + 1} / ${list.size}" }
-        var downX = 0f
-        img.setOnTouchListener { _, e ->   // 左右滑动翻看
-            if (e.action == MotionEvent.ACTION_DOWN) downX = e.x
-            if (e.action == MotionEvent.ACTION_UP && kotlin.math.abs(e.x - downX) > dp(48)) {
-                i = (i + if (e.x < downX) 1 else -1).coerceIn(0, list.size - 1); show()
-            }
-            true
-        }
+        lateinit var img: ZoomView
+        fun show() { img.reset(); img.setImageURI(list[i]); count.text = "${i + 1} / ${list.size}" }
+        img = ZoomView(this) { step -> i = (i + step).coerceIn(0, list.size - 1); show() }
         col.addView(count)
         col.addView(img, LinearLayout.LayoutParams(-1, 0, 1f))
         val bar = LinearLayout(this)
@@ -604,47 +671,113 @@ class MainActivity : ComponentActivity() {
     }
 
     // MARK: 设置
-    private fun choice(col: LinearLayout, title: String, names: List<String>, current: Int, pick: (Int) -> Unit) {
-        col.addView(label(title, 14, Color.GRAY).apply { setPadding(0, dp(18), 0, dp(8)) })
-        val row = LinearLayout(this).apply { background = box(0xFF151517.toInt(), 10); setPadding(dp(4), dp(4), dp(4), dp(4)) }
-        val items = names.map { label(it, 14, Color.GRAY).apply { gravity = Gravity.CENTER } }
-        fun mark(n: Int) = items.forEachIndexed { k, t ->
-            t.background = box(if (k == n) Color.WHITE else Color.TRANSPARENT, 8)
-            t.setTextColor(if (k == n) Color.BLACK else Color.GRAY)
-        }
-        items.forEachIndexed { k, t ->
-            press(t) { mark(k); pick(k) }
-            row.addView(t, LinearLayout.LayoutParams(0, dp(40), 1f))
-        }
-        mark(current); col.addView(row)
+    private var reviewing = false
+    private fun waitingList() = File(filesDir, "review").listFiles { f -> f.extension == "jpg" }
+        ?.sortedByDescending { it.name } ?: emptyList()
+    private fun waiting() = waitingList().firstOrNull()
+
+    private fun export(file: File): Boolean {
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            media("MONO_${file.nameWithoutExtension}.jpg", "image/jpeg")) ?: return false
+        val ok = try {
+            contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } != null
+        } catch (e: java.io.IOException) { false }
+        if (ok) file.delete() else contentResolver.delete(uri, null, null)
+        return ok
     }
 
-    private fun settings(grid: View, focalChip: TextView) {
+    // 挑片：左右滑动翻看，逐张保存或删除
+    private fun review(start: Int = 0) {
+        if (reviewing || isFinishing) return
+        val list = waitingList()
+        if (list.isEmpty()) return
+        var i = start.coerceIn(0, list.size - 1)
+        reviewing = true
         val d = page()
         val col = column()
-        col.addView(action("‹ 返回相机") { d.dismiss() })
-        val focals = listOf(23, 28, 35)
-        choice(col, "主摄默认焦距", focals.map { "${it}mm" }, focals.indexOf(focal)) {
-            focal = focals[it]; prefs.edit().putInt("focal", focal).apply()
-            focalChip.text = "焦段 ${focal}mm"; applyZoom()
+        val count = label("", 14, Color.GRAY).apply { gravity = Gravity.CENTER }
+        lateinit var img: ZoomView
+        fun show() {
+            img.reset(); img.setImageURI(Uri.fromFile(list[i]))
+            count.text = "待挑选 ${i + 1} / ${list.size}   左右滑动 · 双指缩放"
         }
-        choice(col, "照片格式", listOf("JPG", "JPG+RAW"), if (raw) 1 else 0) {
-            if (it == 1 && !rawReady) toast("本机不支持 RAW，将只保存 JPG")
-            raw = it == 1; prefs.edit().putBoolean("raw", raw).apply(); start()
+        img = ZoomView(this) { step -> i = (i + step).coerceIn(0, list.size - 1); show() }
+        col.addView(count)
+        col.addView(img, LinearLayout.LayoutParams(-1, 0, 1f))
+        fun close() { reviewing = false; d.dismiss(); refreshThumb() }
+        fun next() { close(); review(i) }
+        val bar = LinearLayout(this)
+        bar.addView(action("返回") { close() }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(action("删除") {
+            AlertDialog.Builder(this).setMessage("删除这张照片？").setNegativeButton("取消", null)
+                .setPositiveButton("删除") { _, _ -> list[i].delete(); next() }.show()
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+        bar.addView(action("保存到相册") {
+            if (export(list[i])) { toast("已保存到相册"); next() } else toast("保存失败，照片仍保留")
+        }, LinearLayout.LayoutParams(0, -2, 1.6f).apply { marginStart = dp(8) })
+        col.addView(bar)
+        col.addView(action("查看已保存的照片") { close(); gallery(0) },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        d.setOnCancelListener { reviewing = false; refreshThumb() }
+        show(); d.setContentView(col); d.show()
+    }
+
+    // MARK: 毛玻璃设置面板
+    private fun settings(grid: View, focalChip: TextView, onFrame: () -> Unit) {
+        val d = Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(24))
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xB3666668.toInt(), 0xD91C1C1E.toInt())).apply {
+                cornerRadius = dp(36).toFloat(); setStroke(dp(1), 0x66FFFFFF)
+            }
         }
-        choice(col, "照片质量", listOf("高", "标准", "低"), quality) { quality = it; prefs.edit().putInt("quality", it).apply() }
-        choice(col, "构图网格", listOf("关", "开"), if (grid.visibility == View.VISIBLE) 1 else 0) {
-            grid.visibility = if (it == 1) View.VISIBLE else View.GONE
-            prefs.edit().putBoolean("grid", it == 1).apply()
+        sheet.addView(View(this).apply { background = box(0x88FFFFFF.toInt(), 3) },
+            LinearLayout.LayoutParams(dp(40), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(8) })
+        var row = LinearLayout(this)
+        var count = 0
+        fun item(title: String, value: () -> String, tap: () -> Unit) {
+            if (count++ % 3 == 0) { row = LinearLayout(this); sheet.addView(row) }
+            val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+            val circle = label(value(), 15, Color.WHITE).apply {
+                gravity = Gravity.CENTER; background = box(0x80000000.toInt(), 36)
+            }
+            press(circle) { tap(); circle.text = value() }
+            cell.addView(circle, LinearLayout.LayoutParams(dp(72), dp(72)))
+            cell.addView(label(title, 13, Color.WHITE).apply { setPadding(0, dp(6), 0, 0) })
+            row.addView(cell, LinearLayout.LayoutParams(0, -2, 1f).apply { topMargin = dp(14) })
         }
-        choice(col, "成片白边框", listOf("关", "开"), if (prefs.getBoolean("frame", false)) 1 else 0) {
-            prefs.edit().putBoolean("frame", it == 1).apply()
+        fun put(key: String, v: Int) = prefs.edit().putInt(key, v).apply()
+        fun flip(key: String, def: Boolean) = prefs.edit().putBoolean(key, !prefs.getBoolean(key, def)).apply()
+        fun state(key: String, def: Boolean) = if (prefs.getBoolean(key, def)) "开" else "关"
+        item("默认焦距", { "${focal}mm" }) {
+            focal = when (focal) { 23 -> 28; 28 -> 35; else -> 23 }
+            put("focal", focal); focalChip.text = "焦段 ${focal}mm"; applyZoom()
         }
-        choice(col, "参数水印", listOf("关", "参数文字", "JIEWAI 标志"), markStyle()) {
-            prefs.edit().putInt("markStyle", it).apply()
+        item("格式", { if (raw) "+RAW" else "JPG" }) {
+            if (!raw && !rawReady) toast("本机不支持 RAW")
+            else { raw = !raw; prefs.edit().putBoolean("raw", raw).apply(); start() }
         }
-        col.addView(action("参数预设 ›") { presets(d) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
-        d.setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(col) })
+        item("质量", { listOf("高", "标准", "低")[quality] }) { quality = (quality + 1) % 3; put("quality", quality) }
+        item("网格", { state("grid", false) }) {
+            flip("grid", false); grid.visibility = if (prefs.getBoolean("grid", false)) View.VISIBLE else View.GONE
+        }
+        item("边框", { FRAMES[frameStyle()] }) { put("frameStyle", (frameStyle() + 1) % 4); onFrame() }
+        item("水印", { listOf("关", "文字", "标志")[markStyle()] }) { put("markStyle", (markStyle() + 1) % 3) }
+        item("先存App", { state("review", true) }) { flip("review", true) }
+        item("快门声", { state("sound", true) }) { flip("sound", true) }
+        item("参数预设", { "${PRESETS.size}款" }) { d.dismiss(); presets(d) }
+        d.setContentView(sheet)
+        d.window?.apply {
+            setLayout(-1, -2); setGravity(Gravity.BOTTOM)
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setDimAmount(.15f)
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                attributes = attributes.apply { blurBehindRadius = 60 }
+            }
+        }
         d.show()
     }
 
@@ -749,5 +882,46 @@ class ExposureView(context: android.content.Context, private val focusAt: (Float
             val sin = Math.sin(a).toFloat()
             c.drawLine(x + cos * 8 * d, sun + sin * 8 * d, x + cos * 11 * d, sun + sin * 11 * d, paint)
         }
+    }
+}
+
+// 双指缩放、双击放大、放大后拖动；未放大时左右滑动翻页
+class ZoomView(context: android.content.Context, private val page: (Int) -> Unit) : ImageView(context) {
+    private var lastX = 0f
+    private var lastY = 0f
+    private var startX = 0f
+    private var pinched = false
+    private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean { zoom(scaleX * d.scaleFactor); return true }
+    })
+    private val taps = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDoubleTap(e: MotionEvent): Boolean { zoom(if (scaleX > 1f) 1f else 3f); return true }
+    })
+
+    private fun zoom(z: Float) {
+        val v = z.coerceIn(1f, 6f)
+        scaleX = v; scaleY = v; move(0f, 0f)
+    }
+    private fun move(dx: Float, dy: Float) {
+        val mx = width * (scaleX - 1) / 2
+        val my = height * (scaleY - 1) / 2
+        translationX = (translationX + dx).coerceIn(-mx, mx)
+        translationY = (translationY + dy).coerceIn(-my, my)
+    }
+    fun reset() = zoom(1f)
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        pinch.onTouchEvent(e); taps.onTouchEvent(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { lastX = e.rawX; lastY = e.rawY; startX = e.rawX; pinched = false }
+            MotionEvent.ACTION_POINTER_DOWN -> pinched = true
+            MotionEvent.ACTION_MOVE -> if (e.pointerCount == 1 && !pinched) {
+                move(e.rawX - lastX, e.rawY - lastY); lastX = e.rawX; lastY = e.rawY
+            }
+            MotionEvent.ACTION_UP -> if (!pinched && scaleX == 1f && kotlin.math.abs(e.rawX - startX) > width / 6) {
+                page(if (e.rawX < startX) 1 else -1)
+            }
+        }
+        return true
     }
 }
