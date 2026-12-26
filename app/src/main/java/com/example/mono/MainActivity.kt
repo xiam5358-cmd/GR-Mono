@@ -125,7 +125,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var evBar: SeekBar
     private lateinit var info: TextView
     private var lastUri: Uri? = null
-    private val sound = MediaActionSound()
+    private val pool by lazy {
+        android.media.SoundPool.Builder().setMaxStreams(3).setAudioAttributes(android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build()).build()
+    }
+    private var shutterId = 0
     private var camera: Camera? = null
     private var capture: ImageCapture? = null
     private var focal = 28
@@ -147,7 +151,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        sound.load(MediaActionSound.SHUTTER_CLICK)
+        shutterId = pool.load(this, R.raw.shutter, 1)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         focal = prefs.getInt("focal", 28); raw = prefs.getBoolean("raw", false); quality = prefs.getInt("quality", 0)
         preview = GPUImageView(this)
@@ -308,10 +312,60 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK)
             setPadding(dp(8), dp(8), dp(8), dp(12))
         }
+        for (v in listOf(info, badge, moreBtn, focusBtn, filmBtn)) frame.removeView(v)
+        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        for (v in listOf(info, focusBtn, filmBtn)) v.apply { background = null; setTextColor(Color.LTGRAY) }
+        top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(focusBtn); top.addView(filmBtn)
         val holder = FrameLayout(this).apply { addView(frame, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)) }
+
+        // 参数默认收起，点“调”才展开
+        main.visibility = View.VISIBLE
+        val adjust = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        for (v in listOf(main, more, tabs)) adjust.addView(v, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(8), dp(6), dp(8), 0) })
+        fun syncManual() { more.visibility = if (focusMode == 3) View.VISIBLE else View.GONE }
+        syncManual()
+        press(focusBtn) {
+            focusMode = (focusMode + 1) % 4; manual = focusMode > 0
+            focusBtn.text = names[focusMode]; applyFocus(); syncManual()
+            if (focusMode == 3) adjust.visibility = View.VISIBLE
+            prefs.edit().putInt("focusMode", focusMode).apply()
+        }
+
+        // 影调条：这款 app 的主角
+        val strip = LinearLayout(this)
+        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(strip) }
+        val chips = PRESETS.map { p ->
+            val x = p.split(",")
+            label(x[0].substringAfter("· "), 15, Color.GRAY).apply {
+                gravity = Gravity.CENTER; setPadding(dp(14), dp(10), dp(14), dp(10))
+                press(this) { applyLook(x[1].toInt(), x[2].toInt(), x[3].toInt(), x[4].toInt()) }
+                strip.addView(this)
+            }
+        }
+        fun markStrip(values: List<Int>) {
+            val k = PRESETS.indexOfFirst { p -> p.split(",").drop(1).map { it.toInt() } == values }
+            if (k >= 0) preset = k
+            chips.forEachIndexed { n, t ->
+                t.setTextColor(if (n == k) Color.WHITE else Color.GRAY)
+                t.typeface = if (n == k) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            }
+            if (k >= 0) scroll.post { scroll.smoothScrollTo(chips[k].left - scroll.width / 2 + chips[k].width / 2, 0) }
+        }
+        val base = applyLook
+        applyLook = { l, c, g, v -> base(l, c, g, v); markStrip(listOf(l, c, g, v)) }
+        markStrip(listOf(look.lens, Math.round(look.contrast * 100), Math.round(look.grain * 100), Math.round(look.vignette * 100)))
+        val tune = label("调", 15, Color.WHITE).apply { gravity = Gravity.CENTER; background = box(0xFF1C1C1E.toInt(), 18) }
+        press(tune) { adjust.visibility = if (adjust.visibility == View.GONE) View.VISIBLE else View.GONE }
+        val toneRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        toneRow.addView(scroll, LinearLayout.LayoutParams(0, -2, 1f))
+        toneRow.addView(tune, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(6) })
+
+        root.addView(top, LinearLayout.LayoutParams(-1, dp(40)))
         root.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-        for (v in listOf(main, more, tabs)) root.addView(v, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(8), dp(8), dp(8), 0) })
-        root.addView(bottom, LinearLayout.LayoutParams(-1, dp(92)))
+        root.addView(adjust)
+        root.addView(toneRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        root.addView(bottom, LinearLayout.LayoutParams(-1, dp(100)))
         setContentView(root)
         permission.launch(Manifest.permission.CAMERA)
         pending().listFiles { f -> f.extension == "jpg" }?.forEach { processor.execute { develop(it) } }
@@ -349,7 +403,7 @@ class MainActivity : ComponentActivity() {
     private fun slider(root: LinearLayout, title: String, start: Int, change: (Int) -> Unit): SeekBar {
         val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val value = label("$start", 13, Color.WHITE).apply { gravity = Gravity.END }
-        row.addView(label(title, 13, Color.GRAY), LinearLayout.LayoutParams(dp(64), -2))
+        row.addView(label(title, 13, Color.GRAY).apply { setSingleLine() }, LinearLayout.LayoutParams(dp(72), -2))
         val bar = SeekBar(this).apply {
             max = 100; progress = start
             progressTintList = ColorStateList.valueOf(Color.WHITE)
@@ -514,7 +568,7 @@ class MainActivity : ComponentActivity() {
     }
 
     // 可选白边框与参数水印
-    private fun click() { if (prefs.getBoolean("sound", true)) sound.play(MediaActionSound.SHUTTER_CLICK) }
+    private fun click() { if (prefs.getBoolean("sound", true)) pool.play(shutterId, 1f, 1f, 1, 0, 1f) }
     private fun frameStyle() = prefs.getInt("frameStyle", 0)
 
     private fun border(src: Bitmap): Bitmap {
