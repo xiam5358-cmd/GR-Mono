@@ -338,7 +338,9 @@ class MainActivity : ComponentActivity() {
             val down = e.action == MotionEvent.ACTION_DOWN
             if (down) view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             if (down || e.action == MotionEvent.ACTION_UP || e.action == MotionEvent.ACTION_CANCEL)
-                view.animate().scaleX(if (down) .9f else 1f).scaleY(if (down) .9f else 1f).setDuration(80).start()
+                view.animate().scaleX(if (down) .88f else 1f).scaleY(if (down) .88f else 1f)
+                    .alpha(if (down) .75f else 1f).setDuration(if (down) 80L else 250L)
+                    .setInterpolator(android.view.animation.OvershootInterpolator(if (down) 0f else 3f)).start()
             false
         }
         v.setOnClickListener { action() }
@@ -722,93 +724,195 @@ class MainActivity : ComponentActivity() {
         show(); d.setContentView(col); d.show()
     }
 
-    // MARK: 毛玻璃设置面板
-    private fun settings(grid: View, focalChip: TextView, onFrame: () -> Unit) {
+    // MARK: 毛玻璃面板
+    private class Sheet(val dialog: Dialog, val view: LinearLayout, val body: LinearLayout) {
+        fun close(after: () -> Unit = {}) {
+            view.animate().translationY(view.height.toFloat()).setDuration(220)
+                .withEndAction { dialog.dismiss(); after() }.start()
+        }
+    }
+
+    private fun glass(): Sheet {
         val d = Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
-        val sheet = LinearLayout(this).apply {
+        val view = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(24))
+            setPadding(dp(12), 0, dp(12), dp(24))
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(0xB3666668.toInt(), 0xD91C1C1E.toInt())).apply {
                 cornerRadius = dp(36).toFloat(); setStroke(dp(1), 0x66FFFFFF)
             }
         }
-        sheet.addView(View(this).apply { background = box(0x88FFFFFF.toInt(), 3) },
-            LinearLayout.LayoutParams(dp(40), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(8) })
-        var row = LinearLayout(this)
-        var count = 0
-        fun item(title: String, value: () -> String, tap: () -> Unit) {
-            if (count++ % 3 == 0) { row = LinearLayout(this); sheet.addView(row) }
-            val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
-            val circle = label(value(), 15, Color.WHITE).apply {
-                gravity = Gravity.CENTER; background = box(0x80000000.toInt(), 36)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val sheet = Sheet(d, view, body)
+        // 白色把手：点一下或下滑收起
+        val handle = FrameLayout(this).apply {
+            addView(View(this@MainActivity).apply { background = box(0xAAFFFFFF.toInt(), 3) },
+                FrameLayout.LayoutParams(dp(44), dp(5), Gravity.CENTER))
+        }
+        var downY = 0f
+        handle.setOnTouchListener { v, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downY = e.rawY
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    v.animate().scaleX(1.25f).setDuration(80).start()
+                }
+                MotionEvent.ACTION_MOVE -> view.translationY = maxOf(0f, e.rawY - downY)
+                MotionEvent.ACTION_UP -> {
+                    v.animate().scaleX(1f).setDuration(80).start()
+                    val moved = e.rawY - downY
+                    if (moved < dp(8) || moved > dp(60)) sheet.close()
+                    else view.animate().translationY(0f).setDuration(150).start()
+                }
+                MotionEvent.ACTION_CANCEL -> view.animate().translationY(0f).setDuration(150).start()
             }
-            press(circle) { tap(); circle.text = value() }
-            cell.addView(circle, LinearLayout.LayoutParams(dp(72), dp(72)))
-            cell.addView(label(title, 13, Color.WHITE).apply { setPadding(0, dp(6), 0, 0) })
-            row.addView(cell, LinearLayout.LayoutParams(0, -2, 1f).apply { topMargin = dp(14) })
+            true
         }
-        fun put(key: String, v: Int) = prefs.edit().putInt(key, v).apply()
-        fun flip(key: String, def: Boolean) = prefs.edit().putBoolean(key, !prefs.getBoolean(key, def)).apply()
-        fun state(key: String, def: Boolean) = if (prefs.getBoolean(key, def)) "开" else "关"
-        item("默认焦距", { "${focal}mm" }) {
-            focal = when (focal) { 23 -> 28; 28 -> 35; else -> 23 }
-            put("focal", focal); focalChip.text = "焦段 ${focal}mm"; applyZoom()
-        }
-        item("格式", { if (raw) "+RAW" else "JPG" }) {
-            if (!raw && !rawReady) toast("本机不支持 RAW")
-            else { raw = !raw; prefs.edit().putBoolean("raw", raw).apply(); start() }
-        }
-        item("质量", { listOf("高", "标准", "低")[quality] }) { quality = (quality + 1) % 3; put("quality", quality) }
-        item("网格", { state("grid", false) }) {
-            flip("grid", false); grid.visibility = if (prefs.getBoolean("grid", false)) View.VISIBLE else View.GONE
-        }
-        item("边框", { FRAMES[frameStyle()] }) { put("frameStyle", (frameStyle() + 1) % 4); onFrame() }
-        item("水印", { listOf("关", "文字", "标志")[markStyle()] }) { put("markStyle", (markStyle() + 1) % 3) }
-        item("先存App", { state("review", true) }) { flip("review", true) }
-        item("快门声", { state("sound", true) }) { flip("sound", true) }
-        item("参数预设", { "${PRESETS.size}款" }) { d.dismiss(); presets(d) }
-        d.setContentView(sheet)
+        view.addView(handle, LinearLayout.LayoutParams(-1, dp(32)))
+        view.addView(body)
+        d.setContentView(view)
         d.window?.apply {
             setLayout(-1, -2); setGravity(Gravity.BOTTOM)
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            setDimAmount(.15f)
+            setDimAmount(.1f)
             if (android.os.Build.VERSION.SDK_INT >= 31) {
                 addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                attributes = attributes.apply { blurBehindRadius = 60 }
+                attributes = attributes.apply { blurBehindRadius = 40 }
             }
         }
+        view.translationY = resources.displayMetrics.heightPixels.toFloat()
         d.show()
+        view.post {
+            view.translationY = view.height.toFloat()
+            view.animate().translationY(0f).setDuration(320)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+        }
+        return sheet
+    }
+
+    private fun fadeIn(v: View) {
+        v.alpha = 0f; v.scaleX = .94f; v.scaleY = .94f
+        v.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).start()
+    }
+
+    private class Option(val title: String, val names: List<String>,
+                         val current: () -> Int, val pick: (Int) -> Unit)
+
+    private fun settings(grid: View, focalChip: TextView, onFrame: () -> Unit) {
+        fun flag(title: String, key: String, def: Boolean, after: () -> Unit = {}) =
+            Option(title, listOf("关", "开"), { if (prefs.getBoolean(key, def)) 1 else 0 }) {
+                prefs.edit().putBoolean(key, it == 1).apply(); after()
+            }
+        val focals = listOf(23, 28, 35)
+        val options = listOf(
+            Option("默认焦距", focals.map { "${it}mm" }, { focals.indexOf(focal) }) {
+                focal = focals[it]; prefs.edit().putInt("focal", focal).apply()
+                focalChip.text = "焦段 ${focal}mm"; applyZoom()
+            },
+            Option("格式", listOf("JPG", "+RAW"), { if (raw) 1 else 0 }) {
+                if (it == 1 && !rawReady) toast("本机不支持 RAW")
+                else if (raw != (it == 1)) { raw = it == 1; prefs.edit().putBoolean("raw", raw).apply(); start() }
+            },
+            Option("质量", listOf("高", "标准", "低"), { quality }) { quality = it; prefs.edit().putInt("quality", it).apply() },
+            flag("网格", "grid", false) { grid.visibility = if (prefs.getBoolean("grid", false)) View.VISIBLE else View.GONE },
+            Option("边框", FRAMES, { frameStyle() }) { prefs.edit().putInt("frameStyle", it).apply(); onFrame() },
+            Option("水印", listOf("关", "文字", "标志"), { markStyle() }) { prefs.edit().putInt("markStyle", it).apply() },
+            flag("先存App", "review", true),
+            flag("快门声", "sound", true))
+        val sheet = glass()
+
+        fun circle(text: String, size: Int, tap: () -> Unit) = label(text, 15, Color.WHITE).apply {
+            gravity = Gravity.CENTER; background = box(0x80000000.toInt(), size / 2)
+            press(this, tap)
+        }
+
+        fun main() {
+            sheet.body.removeAllViews()
+            var row = LinearLayout(this)
+            for (n in 0..options.size) {
+                if (n % 3 == 0) { row = LinearLayout(this); sheet.body.addView(row) }
+                val o = options.getOrNull(n)
+                val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+                val button = circle(o?.let { it.names[it.current()] } ?: "${PRESETS.size}款", 72) {
+                    if (o == null) sheet.close { presets() } else detail(sheet, o, ::main)
+                }
+                cell.addView(button, LinearLayout.LayoutParams(dp(72), dp(72)))
+                cell.addView(label(o?.title ?: "参数预设", 13, Color.WHITE).apply {
+                    gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0)
+                }, LinearLayout.LayoutParams(-1, -2))
+                row.addView(cell, LinearLayout.LayoutParams(0, -2, 1f).apply { bottomMargin = dp(14) })
+            }
+            fadeIn(sheet.body)
+        }
+        main()
+    }
+
+    // 二级面板：返回、标题、当前值、一排选项
+    private fun detail(sheet: Sheet, o: Option, back: () -> Unit) {
+        sheet.body.removeAllViews()
+        val head = FrameLayout(this)
+        head.addView(label("‹", 26, Color.WHITE).apply {
+            gravity = Gravity.CENTER; background = box(0x80000000.toInt(), 22); press(this, back)
+        }, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.START))
+        head.addView(label(o.title, 16, Color.WHITE), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        sheet.body.addView(head)
+        val big = label(o.names[o.current()], 34, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(14)) }
+        sheet.body.addView(big)
+        val row = LinearLayout(this)
+        val items = mutableListOf<TextView>()
+        fun mark() = items.forEachIndexed { k, t -> t.setTextColor(if (k == o.current()) 0xFFFFD60A.toInt() else Color.WHITE) }
+        o.names.forEachIndexed { k, name ->
+            val t = label(name, 17, Color.WHITE).apply { gravity = Gravity.CENTER }
+            press(t) { o.pick(k); big.text = o.names[o.current()]; mark(); fadeIn(big) }
+            items.add(t)
+            row.addView(t, LinearLayout.LayoutParams(0, dp(56), 1f))
+        }
+        mark()
+        sheet.body.addView(row)
+        fadeIn(sheet.body)
     }
 
     // 预设格式：名称,滤镜,反差,颗粒,暗角
-    private fun presets(parent: Dialog) {
-        val d = page()
-        val col = column()
+    private fun presets() {
+        val sheet = glass()
         val mine = prefs.getString("mine", "")!!.split(";").filter { it.isNotEmpty() }
-        col.addView(action("‹ 返回") { d.dismiss() })
-        col.addView(action("＋ 保存当前参数") {
-            val p = "我的预设 ${mine.size + 1},${look.lens},${Math.round(look.contrast * 100)},${Math.round(look.grain * 100)},${Math.round(look.vignette * 100)}"
-            prefs.edit().putString("mine", (mine + p).joinToString(";")).apply()
-            d.dismiss(); presets(parent)
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        col.addView(label("点「应用到相机」即可直接使用，不用先保存", 13, Color.GRAY).apply { setPadding(0, dp(12), 0, 0) })
         val codes = listOf("STD", "Y48", "R25", "G11")
-        for (p in PRESETS + mine) {
-            val x = p.split(",")
-            val (lens, c, g, v) = x.drop(1).map { it.toInt() }
-            val w = WEIGHTS[lens]
-            val card = column().apply { background = box(0xFF151517.toInt(), 12) }
-            card.addView(label("${x[0]}   ${codes[lens]}", 18, Color.WHITE))
-            card.addView(label("反差 $c · 颗粒 $g · 暗角 $v", 15, Color.WHITE))
-            card.addView(label("RGB Mixer R:%.2f G:%.2f B:%.2f · Contrast %.2f".format(w[0], w[1], w[2], gain(c / 100f)), 12, Color.GRAY))
-            card.addView(action("应用到相机") {
-                applyLook(lens, c, g, v); d.dismiss(); parent.dismiss(); toast("已应用：${x[0]}")
-            }, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END; topMargin = dp(8) })
-            col.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        sheet.body.addView(label("参数预设", 17, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(10)) })
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var row = LinearLayout(this)
+        val all = PRESETS + mine
+        for (n in 0..all.size) {
+            if (n % 2 == 0) { row = LinearLayout(this); list.addView(row) }
+            val x = all.getOrNull(n)?.split(",")
+            val v = x?.drop(1)?.map { it.toInt() }
+            val same = v != null && v == listOf(look.lens, Math.round(look.contrast * 100),
+                Math.round(look.grain * 100), Math.round(look.vignette * 100))
+            val card = label(if (x == null || v == null) "＋\n保存当前参数"
+                    else "${x[0]}\n${codes[v[0]]} · 反差${v[1]} 颗粒${v[2]}", 13, if (same) 0xFFFFD60A.toInt() else Color.WHITE)
+            card.gravity = Gravity.CENTER
+            card.background = box(0x80000000.toInt(), 20)
+            press(card) {
+                if (v == null) {
+                    val p = "我的预设 ${mine.size + 1},${look.lens},${Math.round(look.contrast * 100)},${Math.round(look.grain * 100)},${Math.round(look.vignette * 100)}"
+                    prefs.edit().putString("mine", (mine + p).joinToString(";")).apply()
+                    sheet.close { presets() }
+                } else {
+                    applyLook(v[0], v[1], v[2], v[3]); sheet.close()
+                }
+            }
+            if (n >= PRESETS.size && n < all.size) card.setOnLongClickListener {
+                AlertDialog.Builder(this).setMessage("删除这个预设？").setNegativeButton("取消", null)
+                    .setPositiveButton("删除") { _, _ ->
+                        prefs.edit().putString("mine", mine.filterIndexed { k, _ -> k != n - PRESETS.size }.joinToString(";")).apply()
+                        sheet.close { presets() }
+                    }.show()
+                true
+            }
+            row.addView(card, LinearLayout.LayoutParams(0, dp(68), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
         }
-        d.setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(col) })
-        d.show()
+        if (all.size % 2 == 0) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+        sheet.body.addView(ScrollView(this).apply { addView(list) },
+            LinearLayout.LayoutParams(-1, minOf(dp(76) * ((all.size + 2) / 2), resources.displayMetrics.heightPixels / 2)))
     }
 }
 
