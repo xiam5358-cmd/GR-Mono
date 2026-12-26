@@ -9,8 +9,8 @@ android {
         applicationId = "com.example.mono"
         minSdk = 29
         targetSdk = 34
-        versionCode = 12
-        versionName = "1.2"
+        versionCode = 14
+        versionName = "1.4"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

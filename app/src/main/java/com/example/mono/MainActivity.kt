@@ -44,6 +44,8 @@ uniform sampler2D inputImageTexture;
 uniform vec3 weights;
 uniform vec2 cells;
 uniform float contrast, grain, vignette, seed;
+uniform vec2 gcells, crop;
+float hash(vec2 p) { return fract(sin(dot(p + seed, vec2(12.9898, 78.233))) * 43758.5453); }
 void main() {
   float g = dot(texture2D(inputImageTexture, textureCoordinate).rgb, weights);
   vec2 t = 0.5 / cells;
@@ -54,9 +56,11 @@ void main() {
   g = clamp(g + (g - blur) * 0.4, 0.0, 1.0);
   g = clamp((g - 0.5) * contrast + 0.5, 0.0, 1.0);
   g = clamp((g - 0.015) / 0.93, 0.0, 1.0);
-  float n = fract(sin(dot(floor(textureCoordinate * cells) + seed, vec2(12.9898, 78.233))) * 43758.5453);
-  g += (n - 0.5) * grain * 0.25 * (1.0 - 0.85 * abs(2.0 * g - 1.0));
-  float d = distance(textureCoordinate, vec2(0.5));
+  vec2 q = textureCoordinate * gcells;
+  vec2 i = floor(q), w = smoothstep(0.0, 1.0, fract(q));
+  float n = mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), w.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0)), w.x), w.y);
+  g += (n - 0.5) * grain * 0.34 * (1.0 - 0.85 * abs(2.0 * g - 1.0));
+  float d = length((textureCoordinate - vec2(0.5)) / crop);
   g *= 1.0 - vignette * smoothstep(0.18, 0.72, d);
   gl_FragColor = vec4(vec3(g), 1.0);
 }
@@ -88,7 +92,9 @@ fun sprockets(c: Canvas, w: Int, h: Int, band: Float) {
     }
 }
 
-data class Look(var lens: Int = 0, var contrast: Float = .5f, var grain: Float = .35f, var vignette: Float = .15f)
+data class Look(var lens: Int = 0, var contrast: Float = .5f, var grain: Float = .35f, var vignette: Float = .15f, var size: Float = .3f)
+
+val RATIOS = listOf("全屏" to 0f, "4:3" to 4f / 3, "3:2" to 1.5f, "16:9" to 16f / 9, "2.35:1" to 1 / 2.35f, "1:1" to 1f)
 
 val LENS_NAMES = listOf("标准", "黄滤", "红滤", "绿滤")
 val WEIGHTS = listOf(floatArrayOf(.30f, .59f, .11f), floatArrayOf(.55f, .45f, 0f),
@@ -97,10 +103,12 @@ val WEIGHTS = listOf(floatArrayOf(.30f, .59f, .11f), floatArrayOf(.55f, .45f, 0f
 // 预览和成片共用同一个着色器
 class Mono(private val look: Look, private val cellX: Float, private val cellY: Float) :
     GPUImageFilter(NO_FILTER_VERTEX_SHADER, SHADER) {
+    var cropX = 1f
+    var cropY = 1f
     private val locations = HashMap<String, Int>()
     override fun onInitialized() {
         super.onInitialized()
-        for (n in listOf("weights", "cells", "contrast", "grain", "vignette", "seed"))
+        for (n in listOf("weights", "cells", "gcells", "crop", "contrast", "grain", "vignette", "seed"))
             locations[n] = GLES20.glGetUniformLocation(program, n)
         refresh()
     }
@@ -108,6 +116,9 @@ class Mono(private val look: Look, private val cellX: Float, private val cellY: 
     fun refresh() {
         setFloatVec3(loc("weights"), WEIGHTS[look.lens])
         setFloatVec2(loc("cells"), floatArrayOf(cellX, cellY))
+        val k = .7f + look.size * 2.8f
+        setFloatVec2(loc("gcells"), floatArrayOf(cellX / k, cellY / k))
+        setFloatVec2(loc("crop"), floatArrayOf(cropX, cropY))
         setFloat(loc("contrast"), gain(look.contrast))
         setFloat(loc("grain"), look.grain)
         setFloat(loc("vignette"), look.vignette)
@@ -127,7 +138,7 @@ class MainActivity : ComponentActivity() {
     private var lastUri: Uri? = null
     private val pool by lazy {
         android.media.SoundPool.Builder().setMaxStreams(3).setAudioAttributes(android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build()).build()
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA).build()).build()
     }
     private var shutterId = 0
     private var camera: Camera? = null
@@ -138,6 +149,10 @@ class MainActivity : ComponentActivity() {
     private var rawReady = false
     private var quality = 0   // 0 高 1 标准 2 低
     private var busy = false
+    private var ratio = 0f   // 高/宽，0 为全屏
+    private var shotRatio = 4000 / 3
+    private var cropW = 1f
+    private var cropH = 1f
     private var preset = 0
     private var focusMode = 0   // 0 自动 1 是 1.5m 2 是 3m 3 手动
     private val processor = Executors.newSingleThreadExecutor()
@@ -155,7 +170,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         focal = prefs.getInt("focal", 28); raw = prefs.getBoolean("raw", false); quality = prefs.getInt("quality", 0)
         preview = GPUImageView(this)
-        preview.setScaleType(GPUImage.ScaleType.CENTER_INSIDE)
+        preview.setScaleType(GPUImage.ScaleType.CENTER_CROP)
         preview.setRotation(Rotation.ROTATION_90)
         preview.filter = filter
 
@@ -165,6 +180,11 @@ class MainActivity : ComponentActivity() {
                 var w = MeasureSpec.getSize(ws)
                 var h = w * 4 / 3
                 if (h > MeasureSpec.getSize(hs)) { h = MeasureSpec.getSize(hs); w = h * 3 / 4 }
+                if (ratio == 0f) { w = MeasureSpec.getSize(ws); h = MeasureSpec.getSize(hs) }
+                else { h = (w * ratio).toInt(); if (h > MeasureSpec.getSize(hs)) { h = MeasureSpec.getSize(hs); w = (h / ratio).toInt() } }
+                val r = h.toFloat() / w
+                val fx = minOf(1f, 4f / 3 / r); val fy = minOf(1f, r * 3 / 4)
+                if (fx != cropW || fy != cropH) { cropW = fx; cropH = fy; post { filter.cropX = fy; filter.cropY = fx; filter.refresh() } }
                 super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
                     MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
             }
@@ -181,7 +201,7 @@ class MainActivity : ComponentActivity() {
         }
         grid.visibility = if (prefs.getBoolean("grid", false)) View.VISIBLE else View.GONE
         frame.addView(grid)
-        val touch = ExposureView(this, { x, y -> tapFocus(x, y) }, { step ->
+        val touch = ExposureView(this, { x, y -> tapFocus(.5f + (x - .5f) * cropW, .5f + (y - .5f) * cropH) }, { step ->
             preset = (preset + step + PRESETS.size) % PRESETS.size
             val p = PRESETS[preset].split(",")
             applyLook(p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4].toInt())
@@ -313,16 +333,66 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(8), dp(8), dp(8), dp(12))
         }
         for (v in listOf(info, badge, moreBtn, focusBtn, filmBtn)) frame.removeView(v)
-        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        for (v in listOf(info, focusBtn, filmBtn)) v.apply { background = null; setTextColor(Color.LTGRAY) }
-        top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-        top.addView(focusBtn); top.addView(filmBtn)
+        look.size = prefs.getInt("s", 30) / 100f
+        fun glassBg(r: Int) = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0x66707075, 0x8C101012.toInt())).apply { cornerRadius = dp(r).toFloat(); setStroke(dp(1), 0x40FFFFFF) }
         val holder = FrameLayout(this).apply { addView(frame, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)) }
+        var ratioIndex = prefs.getInt("ratio", 0)
+        fun applyRatio() {
+            ratio = RATIOS[ratioIndex].second
+            if (ratio == 0f) holder.setPadding(0, 0, 0, 0) else holder.setPadding(0, dp(84), 0, dp(170))
+            frame.requestLayout()
+        }
+        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; background = glassBg(22); setPadding(dp(6), 0, dp(6), 0) }
+        val ratioBtn = label(RATIOS[ratioIndex].first, 12, Color.WHITE).apply { pill() }
+        for (v in listOf(info, focusBtn, filmBtn, ratioBtn)) v.apply { background = null; setTextColor(Color.WHITE); maxLines = 1 }
+        top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(focusBtn); top.addView(filmBtn); top.addView(ratioBtn)
+        val ratioRow = LinearLayout(this).apply { background = glassBg(20); visibility = View.GONE }
+        val ratioItems = mutableListOf<TextView>()
+        RATIOS.forEachIndexed { k, pair ->
+            val t = label(pair.first, 13, if (k == ratioIndex) 0xFFFFD60A.toInt() else Color.WHITE).apply { gravity = Gravity.CENTER }
+            press(t) {
+                ratioIndex = k; prefs.edit().putInt("ratio", k).apply(); applyRatio(); ratioBtn.text = pair.first
+                ratioItems.forEachIndexed { n, v -> v.setTextColor(if (n == k) 0xFFFFD60A.toInt() else Color.WHITE) }
+                ratioRow.visibility = View.GONE
+            }
+            ratioItems.add(t); ratioRow.addView(t, LinearLayout.LayoutParams(0, dp(42), 1f))
+        }
+        press(ratioBtn) { ratioRow.visibility = if (ratioRow.visibility == View.GONE) View.VISIBLE else View.GONE; fadeIn(ratioRow) }
 
-        // 参数默认收起，点“调”才展开
-        main.visibility = View.VISIBLE
-        val adjust = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        for (v in listOf(main, more, tabs)) adjust.addView(v, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(8), dp(6), dp(8), 0) })
+        // 参数面板：选项 + 液态滑块
+        val adjust = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = glassBg(28); visibility = View.GONE
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        var param = 0
+        val slide = GlassSlider(this) { v ->
+            when (param) {
+                0 -> sc.progress = v
+                1 -> sg.progress = v
+                2 -> { look.size = v / 100f; filter.refresh() }
+                else -> sv.progress = v
+            }
+        }
+        val names2 = listOf("反差", "颗粒", "颗粒大小", "暗角", "滤镜")
+        val params = LinearLayout(this)
+        val paramViews = mutableListOf<TextView>()
+        fun pick(k: Int) {
+            param = k
+            paramViews.forEachIndexed { n, t -> t.setTextColor(if (n == k) 0xFFFFD60A.toInt() else Color.LTGRAY) }
+            tabs.visibility = if (k == 4) View.VISIBLE else View.GONE
+            slide.visibility = if (k == 4) View.GONE else View.VISIBLE
+            if (k < 4) slide.set(Math.round(listOf(look.contrast, look.grain, look.size, look.vignette)[k] * 100))
+        }
+        names2.forEachIndexed { k, n ->
+            val t = label(n, 13, Color.LTGRAY).apply { gravity = Gravity.CENTER }
+            press(t) { pick(k) }
+            paramViews.add(t); params.addView(t, LinearLayout.LayoutParams(0, dp(34), 1f))
+        }
+        adjust.addView(params)
+        adjust.addView(slide, LinearLayout.LayoutParams(-1, dp(76)))
+        adjust.addView(tabs); adjust.addView(more)
         fun syncManual() { more.visibility = if (focusMode == 3) View.VISIBLE else View.GONE }
         syncManual()
         press(focusBtn) {
@@ -332,41 +402,55 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putInt("focusMode", focusMode).apply()
         }
 
-        // 影调条：这款 app 的主角
         val strip = LinearLayout(this)
         val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(strip) }
-        val chips = PRESETS.map { p ->
+        var current = -1
+        val chips = PRESETS.mapIndexed { n, p ->
             val x = p.split(",")
-            label(x[0].substringAfter("· "), 15, Color.GRAY).apply {
+            label(x[0].substringAfter("· "), 15, Color.LTGRAY).apply {
                 gravity = Gravity.CENTER; setPadding(dp(14), dp(10), dp(14), dp(10))
-                press(this) { applyLook(x[1].toInt(), x[2].toInt(), x[3].toInt(), x[4].toInt()) }
+                press(this) {
+                    if (current == n && adjust.visibility == View.VISIBLE) adjust.visibility = View.GONE
+                    else {
+                        if (current != n) applyLook(x[1].toInt(), x[2].toInt(), x[3].toInt(), x[4].toInt())
+                        adjust.visibility = View.VISIBLE; pick(if (x[3].toInt() >= 60) 1 else 0); fadeIn(adjust)
+                    }
+                }
                 strip.addView(this)
             }
         }
         fun markStrip(values: List<Int>) {
             val k = PRESETS.indexOfFirst { p -> p.split(",").drop(1).map { it.toInt() } == values }
-            if (k >= 0) preset = k
+            if (k >= 0) { preset = k; current = k }
             chips.forEachIndexed { n, t ->
-                t.setTextColor(if (n == k) Color.WHITE else Color.GRAY)
-                t.typeface = if (n == k) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                t.setTextColor(if (n == current) 0xFFFFD60A.toInt() else Color.LTGRAY)
+                t.typeface = if (n == current) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             }
             if (k >= 0) scroll.post { scroll.smoothScrollTo(chips[k].left - scroll.width / 2 + chips[k].width / 2, 0) }
         }
         val base = applyLook
-        applyLook = { l, c, g, v -> base(l, c, g, v); markStrip(listOf(l, c, g, v)) }
+        applyLook = { l, c, g, v ->
+            look.size = if (g >= 60) .65f else .3f
+            base(l, c, g, v); filter.refresh(); markStrip(listOf(l, c, g, v)); pick(param)
+        }
         markStrip(listOf(look.lens, Math.round(look.contrast * 100), Math.round(look.grain * 100), Math.round(look.vignette * 100)))
-        val tune = label("调", 15, Color.WHITE).apply { gravity = Gravity.CENTER; background = box(0xFF1C1C1E.toInt(), 18) }
-        press(tune) { adjust.visibility = if (adjust.visibility == View.GONE) View.VISIBLE else View.GONE }
-        val toneRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        toneRow.addView(scroll, LinearLayout.LayoutParams(0, -2, 1f))
-        toneRow.addView(tune, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(6) })
+        pick(1)
 
-        root.addView(top, LinearLayout.LayoutParams(-1, dp(40)))
-        root.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(adjust)
-        root.addView(toneRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        root.addView(bottom, LinearLayout.LayoutParams(-1, dp(100)))
-        setContentView(root)
+        val dock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = glassBg(34); setPadding(dp(8), dp(4), dp(8), dp(4)) }
+        dock.addView(scroll)
+        dock.addView(bottom, LinearLayout.LayoutParams(-1, dp(92)))
+        val lower = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        lower.addView(adjust, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        lower.addView(dock)
+        val screen = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        screen.addView(holder, FrameLayout.LayoutParams(-1, -1))
+        screen.addView(top, FrameLayout.LayoutParams(-1, dp(44), Gravity.TOP).apply { setMargins(dp(8), dp(36), dp(8), 0) })
+        screen.addView(ratioRow, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(8), dp(86), dp(8), 0) })
+        screen.addView(lower, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(8), 0, dp(8), dp(10)) })
+        applyRatio()
+        if (android.os.Build.VERSION.SDK_INT >= 28)
+            window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
+        setContentView(screen)
         permission.launch(Manifest.permission.CAMERA)
         pending().listFiles { f -> f.extension == "jpg" }?.forEach { processor.execute { develop(it) } }
     }
@@ -509,7 +593,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         prefs.edit().putInt("lens", look.lens).putInt("c", Math.round(look.contrast * 100))
-            .putInt("g", Math.round(look.grain * 100)).putInt("v", Math.round(look.vignette * 100)).apply()
+            .putInt("g", Math.round(look.grain * 100)).putInt("v", Math.round(look.vignette * 100)).putInt("s", Math.round(look.size * 100)).apply()
     }
 
     private fun media(name: String, mime: String) = ContentValues().apply {
@@ -525,8 +609,9 @@ class MainActivity : ComponentActivity() {
         if (busy) return
         busy = true
         val stamp = System.currentTimeMillis()
+        shotRatio = (preview.height * 1000L / maxOf(1, preview.width)).toInt()
         val tag = listOf(stamp, look.lens, Math.round(look.contrast * 100), Math.round(look.grain * 100),
-            Math.round(look.vignette * 100), focal).joinToString("_")
+            Math.round(look.vignette * 100), focal, Math.round(look.size * 100), shotRatio).joinToString("_")
         val part = File(pending(), "$tag.part")
         val jpeg = ImageCapture.OutputFileOptions.Builder(part).build()
         val done = object : ImageCapture.OnImageSavedCallback {
@@ -548,13 +633,18 @@ class MainActivity : ComponentActivity() {
     private fun develop(file: File) {
         try {
             val x = file.nameWithoutExtension.split("_").map { it.toLong() }
-            val shot = Look(x[1].toInt(), x[2] / 100f, x[3] / 100f, x[4] / 100f)
-            val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { d, _, _ ->
+            val shot = Look(x[1].toInt(), x[2] / 100f, x[3] / 100f, x[4] / 100f, x.getOrElse(6) { 30L } / 100f)
+            val full = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { d, _, _ ->
                 d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 if (quality == 2) d.setTargetSampleSize(2)
             }
+            val r = x.getOrElse(7) { 1333L } / 1000f
+            val tall = full.height.toFloat() / full.width
+            val cw = if (r > tall) (full.height / r).toInt() else full.width
+            val ch = if (r > tall) full.height else (full.width * r).toInt()
+            val bmp = Bitmap.createBitmap(full, (full.width - cw) / 2, (full.height - ch) / 2, cw, ch)
             val gpu = GPUImage(this)
-            gpu.setFilter(Mono(shot, 1500f, 2000f))
+            gpu.setFilter(Mono(shot, 1500f * cw / full.width, 2000f * ch / full.height))
             val exif = android.media.ExifInterface(file.path)
             val t = exif.getAttributeDouble(android.media.ExifInterface.TAG_EXPOSURE_TIME, 0.0)
             val iso = exif.getAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS)
@@ -568,6 +658,13 @@ class MainActivity : ComponentActivity() {
     }
 
     // 可选白边框与参数水印
+    override fun onWindowFocusChanged(focus: Boolean) {
+        super.onWindowFocusChanged(focus)
+        if (focus) window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+    }
+
     private fun click() { if (prefs.getBoolean("sound", true)) pool.play(shutterId, 1f, 1f, 1, 0, 1f) }
     private fun frameStyle() = prefs.getInt("frameStyle", 0)
 
@@ -1081,5 +1178,58 @@ class ZoomView(context: android.content.Context, private val page: (Int) -> Unit
             }
         }
         return true
+    }
+}
+
+// 液态滑块：按住时滑钮放大，拖动时按速度拉伸，上方实时显示数值
+class GlassSlider(context: android.content.Context, private val change: (Int) -> Unit) : View(context) {
+    private val d = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private var value = 0
+    private var grow = 0f
+    private var stretch = 0f
+    private var lastX = 0f
+
+    fun set(v: Int) { value = v; invalidate() }
+
+    private fun animateGrow(to: Float) = android.animation.ValueAnimator.ofFloat(grow, to).apply {
+        duration = 260
+        interpolator = android.view.animation.OvershootInterpolator(2.5f)
+        addUpdateListener { grow = it.animatedValue as Float; stretch *= .7f; invalidate() }
+        start()
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.action == MotionEvent.ACTION_DOWN) { parent.requestDisallowInterceptTouchEvent(true); lastX = e.x; animateGrow(1f) }
+        if (e.action == MotionEvent.ACTION_UP || e.action == MotionEvent.ACTION_CANCEL) { animateGrow(0f); return true }
+        stretch = minOf(1f, stretch * .6f + kotlin.math.abs(e.x - lastX) / (24 * d))
+        lastX = e.x
+        val v = (((e.x - 28 * d) / (width - 56 * d)) * 100).toInt().coerceIn(0, 100)
+        if (v != value) {
+            if (v / 5 != value / 5) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            value = v; change(v)
+        }
+        invalidate()
+        return true
+    }
+
+    override fun onDraw(c: Canvas) {
+        val left = 28 * d
+        val x = left + (width - 2 * left) * value / 100f
+        val y = height - 24 * d
+        p.style = Paint.Style.FILL
+        p.color = 0x40FFFFFF
+        c.drawRoundRect(left, y - 3 * d, width - left, y + 3 * d, 3 * d, 3 * d, p)
+        p.color = 0xFFFFD60A.toInt()
+        c.drawRoundRect(left, y - 3 * d, x, y + 3 * d, 3 * d, 3 * d, p)
+        val w = (18 + 6 * grow + 10 * stretch) * d
+        val h = (13 + 5 * grow - 3 * stretch) * d
+        p.color = if (grow > .5f) 0x66FFFFFF else 0xFFF2F2F2.toInt()
+        c.drawRoundRect(x - w, y - h, x + w, y + h, h, h, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 1.5f * d; p.color = 0xCCFFFFFF.toInt()
+        c.drawRoundRect(x - w, y - h, x + w, y + h, h, h, p)
+        p.style = Paint.Style.FILL; p.color = Color.WHITE
+        p.textSize = (17 + 7 * grow) * d
+        c.drawText("$value", x, y - h - 10 * d, p)
     }
 }
