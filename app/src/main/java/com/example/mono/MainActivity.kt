@@ -141,6 +141,16 @@ class MainActivity : ComponentActivity() {
             .setUsage(android.media.AudioAttributes.USAGE_MEDIA).build()).build()
     }
     private var shutterId = 0
+    private var tickId = 0
+    private var zoom = 28 / 23f
+    private var zoomBar: ZoomBar? = null
+    private fun tick() { if (prefs.getBoolean("sound", true)) pool.play(tickId, .6f, .6f, 0, 0, 1f) }
+    private fun setZoom(z: Float) {
+        val state = camera?.cameraInfo?.zoomState?.value
+        zoom = z.coerceIn(maxOf(.5f, state?.minZoomRatio ?: 1f), minOf(5f, state?.maxZoomRatio ?: 5f))
+        camera?.cameraControl?.setZoomRatio(zoom)
+        zoomBar?.show(zoom, state?.minZoomRatio ?: 1f)
+    }
     private var camera: Camera? = null
     private var capture: ImageCapture? = null
     private var focal = 28
@@ -166,7 +176,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        shutterId = pool.load(this, R.raw.shutter, 1)
+        shutterId = pool.load(this, R.raw.shutter, 1); tickId = pool.load(this, R.raw.tick, 1)
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         focal = prefs.getInt("focal", 28); raw = prefs.getBoolean("raw", false); quality = prefs.getInt("quality", 0)
         preview = GPUImageView(this)
@@ -207,6 +218,7 @@ class MainActivity : ComponentActivity() {
             applyLook(p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4].toInt())
             toast(p[0])
         }) { evBar.progress = it }
+        touch.onPinch = { setZoom(zoom * it) }
         frame.addView(touch)
         info = label("—", 12, Color.WHITE).apply { pill() }
         val badge = label("", 12, Color.WHITE).apply { pill() }
@@ -314,10 +326,21 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(3), dp(3), dp(3), dp(3)); addView(shutter)
         }
         press(ring) {
+            (ring.getTag() as? Runnable)?.run()
             click()
             preview.alpha = 0f
             preview.animate().alpha(1f).setDuration(180).start()
             shoot()
+        }
+        ring.setOnTouchListener { v, e ->
+            val down = e.action == MotionEvent.ACTION_DOWN
+            if (down) v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (down || e.action == MotionEvent.ACTION_UP || e.action == MotionEvent.ACTION_CANCEL) {
+                shutter.animate().scaleX(if (down) .78f else 1f).scaleY(if (down) .78f else 1f).setDuration(if (down) 60L else 280L)
+                    .setInterpolator(android.view.animation.OvershootInterpolator(if (down) 0f else 4f)).start()
+                v.animate().scaleX(if (down) 1.08f else 1f).scaleY(if (down) 1.08f else 1f).setDuration(120).start()
+            }
+            false
         }
         val gear = ImageView(this).apply {
             setImageResource(R.drawable.ic_tune); background = box(0xFF151517.toInt(), 28)
@@ -348,18 +371,39 @@ class MainActivity : ComponentActivity() {
         for (v in listOf(info, focusBtn, filmBtn, ratioBtn)) v.apply { background = null; setTextColor(Color.WHITE); maxLines = 1 }
         top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
         top.addView(focusBtn); top.addView(filmBtn); top.addView(ratioBtn)
-        val ratioRow = LinearLayout(this).apply { background = glassBg(20); visibility = View.GONE }
-        val ratioItems = mutableListOf<TextView>()
-        RATIOS.forEachIndexed { k, pair ->
-            val t = label(pair.first, 13, if (k == ratioIndex) 0xFFFFD60A.toInt() else Color.WHITE).apply { gravity = Gravity.CENTER }
-            press(t) {
-                ratioIndex = k; prefs.edit().putInt("ratio", k).apply(); applyRatio(); ratioBtn.text = pair.first
-                ratioItems.forEachIndexed { n, v -> v.setTextColor(if (n == k) 0xFFFFD60A.toInt() else Color.WHITE) }
-                ratioRow.visibility = View.GONE
-            }
-            ratioItems.add(t); ratioRow.addView(t, LinearLayout.LayoutParams(0, dp(42), 1f))
+        top.isBaselineAligned = false
+        for (v in listOf(info, focusBtn, filmBtn, ratioBtn)) {
+            v.setPadding(dp(8), 0, dp(8), 0); v.gravity = Gravity.CENTER
+            v.layoutParams = LinearLayout.LayoutParams(if (v == info) 0 else -2, -1, if (v == info) 1f else 0f)
         }
-        press(ratioBtn) { ratioRow.visibility = if (ratioRow.visibility == View.GONE) View.VISIBLE else View.GONE; fadeIn(ratioRow) }
+        ratioBtn.text = if (ratioIndex == 0) "比例" else "比例 ${RATIOS[ratioIndex].first}"
+        val menu = LinearLayout(this).apply { background = glassBg(20); visibility = View.GONE }
+        var openMenu: View? = null
+        val closeMenu = Runnable { menu.visibility = View.GONE; openMenu = null }
+        fun dropdown(anchor: View, items: List<String>, current: Int, choose: (Int) -> Unit) {
+            menu.removeCallbacks(closeMenu); tick()
+            if (openMenu == anchor) { closeMenu.run(); return }
+            openMenu = anchor; menu.removeAllViews()
+            items.forEachIndexed { k, name ->
+                val t = label(name, 13, if (k == current) 0xFFFFD60A.toInt() else Color.WHITE).apply { gravity = Gravity.CENTER }
+                press(t) { choose(k); tick(); closeMenu.run() }
+                menu.addView(t, LinearLayout.LayoutParams(0, dp(42), 1f))
+            }
+            menu.visibility = View.VISIBLE; fadeIn(menu); menu.postDelayed(closeMenu, 4000)
+        }
+        press(ratioBtn) {
+            val list = RATIOS.drop(1)
+            dropdown(ratioBtn, list.map { it.first }, ratioIndex - 1) { k ->
+                ratioIndex = if (ratioIndex == k + 1) 0 else k + 1   // 再点一次已选比例：铺满屏幕
+                prefs.edit().putInt("ratio", ratioIndex).apply(); applyRatio()
+                ratioBtn.text = if (ratioIndex == 0) "比例" else "比例 ${RATIOS[ratioIndex].first}"
+            }
+        }
+        press(filmBtn) {
+            dropdown(filmBtn, FRAMES, frameStyle()) { k ->
+                prefs.edit().putInt("frameStyle", k).apply(); filmBtn.text = "边框 ${FRAMES[k]}"; film.invalidate()
+            }
+        }
 
         // 参数面板：选项 + 液态滑块
         val adjust = LinearLayout(this).apply {
@@ -367,7 +411,10 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
         var param = 0
+        val autoHide = Runnable { adjust.visibility = View.GONE }
+        fun keepOpen() { adjust.removeCallbacks(autoHide); adjust.postDelayed(autoHide, 5000) }
         val slide = GlassSlider(this) { v ->
+            keepOpen()
             when (param) {
                 0 -> sc.progress = v
                 1 -> sg.progress = v
@@ -387,7 +434,7 @@ class MainActivity : ComponentActivity() {
         }
         names2.forEachIndexed { k, n ->
             val t = label(n, 13, Color.LTGRAY).apply { gravity = Gravity.CENTER }
-            press(t) { pick(k) }
+            press(t) { pick(k); keepOpen(); tick() }
             paramViews.add(t); params.addView(t, LinearLayout.LayoutParams(0, dp(34), 1f))
         }
         adjust.addView(params)
@@ -396,20 +443,46 @@ class MainActivity : ComponentActivity() {
         fun syncManual() { more.visibility = if (focusMode == 3) View.VISIBLE else View.GONE }
         syncManual()
         press(focusBtn) {
-            focusMode = (focusMode + 1) % 4; manual = focusMode > 0
-            focusBtn.text = names[focusMode]; applyFocus(); syncManual()
-            if (focusMode == 3) adjust.visibility = View.VISIBLE
-            prefs.edit().putInt("focusMode", focusMode).apply()
+            dropdown(focusBtn, names, focusMode) { k ->
+                focusMode = k; manual = k > 0; focusBtn.text = names[k]; applyFocus(); syncManual()
+                if (k == 3) adjust.visibility = View.VISIBLE
+                prefs.edit().putInt("focusMode", k).apply()
+            }
         }
 
         val strip = LinearLayout(this)
-        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(strip) }
+        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val pillView = View(this).apply { background = box(0x40FFFFFF, 20, 0x80FFFFFF.toInt()) }
+        val wrap = FrameLayout(this)
+        wrap.addView(pillView, FrameLayout.LayoutParams(0, dp(38), Gravity.CENTER_VERTICAL))
+        wrap.addView(strip); scroll.addView(wrap)
+        fun glide(target: View) {
+            val fromX = pillView.translationX; val fromW = pillView.width
+            android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 340
+                interpolator = android.view.animation.OvershootInterpolator(1.4f)
+                addUpdateListener {
+                    val a = it.animatedValue as Float
+                    pillView.translationX = fromX + (target.left - fromX) * a
+                    pillView.layoutParams = pillView.layoutParams.apply { width = (fromW + (target.width - fromW) * a).toInt() }
+                    pillView.scaleY = 1f - .25f * maxOf(0f, kotlin.math.sin(a * 3.14f))
+                }
+                start()
+            }
+        }
+        val grainChip = label("银盐颗粒", 15, Color.WHITE).apply { setPadding(dp(14), dp(10), dp(14), dp(10)) }
+        press(grainChip) {
+            tick(); glide(grainChip); adjust.visibility = View.VISIBLE; pick(1); fadeIn(adjust); keepOpen()
+        }
+        strip.addView(grainChip)
+        ring.tag = autoHide
         var current = -1
         val chips = PRESETS.mapIndexed { n, p ->
             val x = p.split(",")
             label(x[0].substringAfter("· "), 15, Color.LTGRAY).apply {
                 gravity = Gravity.CENTER; setPadding(dp(14), dp(10), dp(14), dp(10))
                 press(this) {
+                    tick(); glide(this); keepOpen()
                     if (current == n && adjust.visibility == View.VISIBLE) adjust.visibility = View.GONE
                     else {
                         if (current != n) applyLook(x[1].toInt(), x[2].toInt(), x[3].toInt(), x[4].toInt())
@@ -426,7 +499,7 @@ class MainActivity : ComponentActivity() {
                 t.setTextColor(if (n == current) 0xFFFFD60A.toInt() else Color.LTGRAY)
                 t.typeface = if (n == current) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             }
-            if (k >= 0) scroll.post { scroll.smoothScrollTo(chips[k].left - scroll.width / 2 + chips[k].width / 2, 0) }
+            if (k >= 0) scroll.post { glide(chips[k]); scroll.smoothScrollTo(chips[k].left - scroll.width / 2 + chips[k].width / 2, 0) }
         }
         val base = applyLook
         applyLook = { l, c, g, v ->
@@ -441,11 +514,19 @@ class MainActivity : ComponentActivity() {
         dock.addView(bottom, LinearLayout.LayoutParams(-1, dp(92)))
         val lower = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         lower.addView(adjust, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        val bar = ZoomBar(this) { target ->
+            tick()
+            android.animation.ValueAnimator.ofFloat(zoom, target).apply {
+                duration = 280; addUpdateListener { setZoom(it.animatedValue as Float) }; start()
+            }
+        }
+        zoomBar = bar
+        lower.addView(bar, LinearLayout.LayoutParams(dp(230), dp(46)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(6) })
         lower.addView(dock)
         val screen = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         screen.addView(holder, FrameLayout.LayoutParams(-1, -1))
         screen.addView(top, FrameLayout.LayoutParams(-1, dp(44), Gravity.TOP).apply { setMargins(dp(8), dp(36), dp(8), 0) })
-        screen.addView(ratioRow, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(8), dp(86), dp(8), 0) })
+        screen.addView(menu, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(8), dp(86), dp(8), 0) })
         screen.addView(lower, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(8), 0, dp(8), dp(10)) })
         applyRatio()
         if (android.os.Build.VERSION.SDK_INT >= 28)
@@ -582,7 +663,7 @@ class MainActivity : ComponentActivity() {
         camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
     }
 
-    private fun applyZoom() { camera?.cameraControl?.setZoomRatio(maxOf(1f, focal / 23f)) }
+    private fun applyZoom() = setZoom(focal / 23f)
 
     override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
         if (code != KeyEvent.KEYCODE_VOLUME_DOWN && code != KeyEvent.KEYCODE_VOLUME_UP) return super.onKeyDown(code, event)
@@ -611,7 +692,7 @@ class MainActivity : ComponentActivity() {
         val stamp = System.currentTimeMillis()
         shotRatio = (preview.height * 1000L / maxOf(1, preview.width)).toInt()
         val tag = listOf(stamp, look.lens, Math.round(look.contrast * 100), Math.round(look.grain * 100),
-            Math.round(look.vignette * 100), focal, Math.round(look.size * 100), shotRatio).joinToString("_")
+            Math.round(look.vignette * 100), Math.round(zoom * 23), Math.round(look.size * 100), shotRatio).joinToString("_")
         val part = File(pending(), "$tag.part")
         val jpeg = ImageCapture.OutputFileOptions.Builder(part).build()
         val done = object : ImageCapture.OnImageSavedCallback {
@@ -806,7 +887,7 @@ class MainActivity : ComponentActivity() {
         val col = column()
         val count = label("", 14, Color.GRAY).apply { gravity = Gravity.CENTER }
         lateinit var img: ZoomView
-        fun show() { img.reset(); img.setImageURI(list[i]); count.text = "${i + 1} / ${list.size}" }
+        fun show() { img.reset(); img.load(list[i]); count.text = "${i + 1} / ${list.size}" }
         img = ZoomView(this) { step -> i = (i + step).coerceIn(0, list.size - 1); show() }
         col.addView(count)
         col.addView(img, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -851,7 +932,7 @@ class MainActivity : ComponentActivity() {
         val count = label("", 14, Color.GRAY).apply { gravity = Gravity.CENTER }
         lateinit var img: ZoomView
         fun show() {
-            img.reset(); img.setImageURI(Uri.fromFile(list[i]))
+            img.reset(); img.load(Uri.fromFile(list[i]))
             count.text = "待挑选 ${i + 1} / ${list.size}   左右滑动 · 双指缩放"
         }
         img = ZoomView(this) { step -> i = (i + step).coerceIn(0, list.size - 1); show() }
@@ -1079,6 +1160,11 @@ class ExposureView(context: android.content.Context, private val focusAt: (Float
     private var startValue = 50
     private var downY = 0f
     private var downX = 0f
+    var onPinch: (Float) -> Unit = {}
+    private var pinched = false
+    private val scaler = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(s: ScaleGestureDetector): Boolean { onPinch(s.scaleFactor); return true }
+    })
     private var boxOn = false
     private var sliderOn = false
     private val hide = Runnable { boxOn = false; sliderOn = false; invalidate() }
@@ -1090,6 +1176,10 @@ class ExposureView(context: android.content.Context, private val focusAt: (Float
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        scaler.onTouchEvent(e)
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) pinched = false
+        if (e.pointerCount > 1) { pinched = true; sliderOn = false; boxOn = false; removeCallbacks(longPress); invalidate() }
+        if (pinched) return true
         when (e.action) {
             MotionEvent.ACTION_DOWN -> {
                 removeCallbacks(hide)
@@ -1164,9 +1254,23 @@ class ZoomView(context: android.content.Context, private val page: (Int) -> Unit
         translationY = (translationY + dy).coerceIn(-my, my)
     }
     fun reset() = zoom(1f)
+    fun load(uri: Uri) {
+        tag = uri
+        setImageDrawable(null)
+        Thread {
+            try {
+                val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { d, info, _ ->
+                    val big = maxOf(info.size.width, info.size.height)
+                    if (big > 2560) d.setTargetSize(info.size.width * 2560 / big, info.size.height * 2560 / big)
+                }
+                post { if (tag == uri) setImageBitmap(bmp) }
+            } catch (e: java.io.IOException) { }
+        }.start()
+    }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        pinch.onTouchEvent(e); taps.onTouchEvent(e)
+        val raw = MotionEvent.obtain(e).apply { setLocation(e.rawX, e.rawY) }
+        pinch.onTouchEvent(raw); taps.onTouchEvent(raw); raw.recycle()
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> { lastX = e.rawX; lastY = e.rawY; startX = e.rawX; pinched = false }
             MotionEvent.ACTION_POINTER_DOWN -> pinched = true
@@ -1231,5 +1335,52 @@ class GlassSlider(context: android.content.Context, private val change: (Int) ->
         p.style = Paint.Style.FILL; p.color = Color.WHITE
         p.textSize = (17 + 7 * grow) * d
         c.drawText("$value", x, y - h - 10 * d, p)
+    }
+}
+
+// .5 1× 2 5 变焦条，玻璃指示块随倍率滑动
+class ZoomBar(context: android.content.Context, private val go: (Float) -> Unit) : View(context) {
+    private val d = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val stops = floatArrayOf(.5f, 1f, 2f, 5f)
+    private var zoom = 1.2f
+    private var min = 1f
+
+    fun show(z: Float, minimum: Float) { zoom = z; min = minimum; invalidate() }
+
+    private fun position(z: Float): Float {   // 倍率在四个刻度间的连续位置
+        var k = 0
+        while (k < 2 && z > stops[k + 1]) k++
+        return k + ((z - stops[k]) / (stops[k + 1] - stops[k])).coerceIn(0f, 1f)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.action == MotionEvent.ACTION_DOWN) animate().scaleX(1.06f).scaleY(1.06f).setDuration(100).start()
+        if (e.action == MotionEvent.ACTION_UP || e.action == MotionEvent.ACTION_CANCEL) {
+            animate().scaleX(1f).scaleY(1f).setDuration(200).start()
+            val z = stops[(e.x / width * 4).toInt().coerceIn(0, 3)]
+            if (e.action == MotionEvent.ACTION_UP && z >= min) go(z)
+        }
+        return true
+    }
+
+    override fun onDraw(c: Canvas) {
+        val step = width / 4f
+        val cy = height / 2f
+        p.color = 0x66000000
+        c.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), cy, cy, p)
+        val x = step * (position(zoom) + .5f)
+        p.color = 0x55FFFFFF
+        c.drawCircle(x, cy, cy - 3 * d, p)
+        p.textSize = 14 * d
+        val near = stops.indices.minByOrNull { kotlin.math.abs(position(zoom) - it) }!!
+        stops.forEachIndexed { k, v ->
+            if (k != near) {
+                p.color = if (v >= min) Color.WHITE else Color.GRAY
+                c.drawText(if (v < 1) ".5" else "${v.toInt()}", step * (k + .5f), cy + 5 * d, p)
+            }
+        }
+        p.color = 0xFFFFD60A.toInt()
+        c.drawText("%.1f×".format(zoom), x, cy + 5 * d, p)
     }
 }
